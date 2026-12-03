@@ -69,3 +69,4 @@ export function getAuthUserFromRequest(req: NextRequest): TokenPayload | null {
 
   return null;
 }
+

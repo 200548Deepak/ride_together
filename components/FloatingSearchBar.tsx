@@ -349,3 +349,4 @@ export const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
 };
 
 export default FloatingSearchBar;
+
