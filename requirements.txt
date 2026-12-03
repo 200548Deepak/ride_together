@@ -1,0 +1,74 @@
+# ==============================================================================
+# Ride Together (Next.js Full-Stack Web App) — AWS EC2 Deployment Requirements
+# ==============================================================================
+# Note: This is a Node.js / Next.js application (package.json + package-lock.json).
+# It does not use Python pip. This file lists every OS, infrastructure, global,
+# and npm package required to build and run the app on an AWS EC2 Ubuntu instance.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. AWS EC2 OS & System Packages (Ubuntu 24.04 LTS via apt)
+# ------------------------------------------------------------------------------
+# Install with:
+#   sudo apt update && sudo apt install -y git curl nginx openssl
+git
+curl
+nginx
+openssl
+
+# Optional HTTPS/SSL (Certbot for Nginx):
+#   sudo apt install -y certbot python3-certbot-nginx
+certbot
+python3-certbot-nginx
+
+# ------------------------------------------------------------------------------
+# 2. Runtime & Process Manager (Node.js 20 LTS + Global npm tools)
+# ------------------------------------------------------------------------------
+# Install Node.js 20 LTS:
+#   curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+#   sudo apt install -y nodejs
+# Install PM2 globally:
+#   sudo npm install -g pm2
+nodejs>=20.0.0
+npm>=10.0.0
+pm2
+
+# ------------------------------------------------------------------------------
+# 3. Application Runtime Dependencies (from package.json -> dependencies)
+# ------------------------------------------------------------------------------
+# Installed automatically via `npm ci` (or `npm install`) inside the project folder
+@supabase/supabase-js@^2.49.0
+bcryptjs@^3.0.3
+jsonwebtoken@^9.0.3
+next@^14.2.20
+react@^18.3.1
+react-dom@^18.3.1
+
+# ------------------------------------------------------------------------------
+# 4. Build & TypeScript Dependencies (from package.json -> devDependencies)
+# ------------------------------------------------------------------------------
+# Required on EC2 to run `npm run build` (Next.js production build & Tailwind CSS)
+@types/bcryptjs@^2.4.6
+@types/jsonwebtoken@^9.0.10
+@types/node@^20.17.0
+@types/react@^18.3.1
+@types/react-dom@^18.3.1
+autoprefixer@^10.6.2
+postcss@^8.5.32
+tailwindcss@^3.4.19
+typescript@^5.6.3
+
+# ==============================================================================
+# Quick AWS EC2 Setup Commands
+# ==============================================================================
+# 1. System & Node setup:
+#    sudo apt update && sudo apt install -y git curl nginx openssl
+#    curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+#    sudo apt install -y nodejs
+#    sudo npm install -g pm2
+#
+# 2. App dependencies & build (inside /var/www/ride-together):
+#    npm ci
+#    npm run build
+#    pm2 start npm --name "ride-together" -- run start -- -p 3001
+# ==============================================================================
