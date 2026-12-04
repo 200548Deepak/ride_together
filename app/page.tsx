@@ -90,6 +90,24 @@ export default function HomePage() {
           <div className="pt-8">
             <FloatingSearchBar />
           </div>
+
+          {/* Quick Rider & Driver Links */}
+          <div className="pt-4 flex flex-wrap items-center justify-center gap-3 text-xs font-bold">
+            <Link
+              href="/myride"
+              className="px-4 py-2 rounded-full bg-white border border-gray-200 text-[#054752] hover:border-[#00aff5] hover:text-[#00aff5] shadow-xs transition-all flex items-center gap-1.5"
+            >
+              <span>🎫</span>
+              <span>My Rides</span>
+            </Link>
+            <Link
+              href="/driver"
+              className="px-4 py-2 rounded-full bg-white border border-gray-200 text-[#054752] hover:border-[#00aff5] hover:text-[#00aff5] shadow-xs transition-all flex items-center gap-1.5"
+            >
+              <span>🚗</span>
+              <span>Driver Dashboard</span>
+            </Link>
+          </div>
         </div>
       </section>
 
@@ -296,11 +314,11 @@ export default function HomePage() {
           <div className="space-y-3">
             <h4 className="font-bold text-xs uppercase tracking-wider text-[#054752]">About Ride Together</h4>
             <ul className="space-y-2 text-[#708c91] text-xs">
+              <li><Link href="/myride" className="hover:underline font-semibold text-[#054752]">My Rides</Link></li>
+              <li><Link href="/driver" className="hover:underline font-semibold text-[#054752]">Driver Hub</Link></li>
               <li><span className="hover:underline cursor-pointer">How It Works</span></li>
               <li><span className="hover:underline cursor-pointer">About Us</span></li>
               <li><span className="hover:underline cursor-pointer">Sustainability</span></li>
-              <li><span className="hover:underline cursor-pointer">Press & Media</span></li>
-              <li><span className="hover:underline cursor-pointer">Careers</span></li>
             </ul>
           </div>
 

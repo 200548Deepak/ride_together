@@ -48,8 +48,10 @@ export interface DriverRideBooking {
   seats_reserved: number;
   total_price: number;
   currency: string;
-  status: 'pending' | 'confirmed' | 'cancelled';
+  status: 'pending' | 'confirmed' | 'completed' | 'cancelled';
   payment_method: string;
+  cancelled_at?: string;
+  cancelled_by?: string;
   created_at: string;
   passenger?: {
     id: string;
@@ -82,7 +84,19 @@ export interface DriverRideItem {
   available_seats: number;
   price_amount: number;
   currency: string;
-  status: 'SCHEDULED' | 'ACTIVE' | 'COMPLETED' | 'CANCELLED';
+  status:
+    | 'upcoming'
+    | 'ongoing'
+    | 'completed'
+    | 'cancelled'
+    | 'active'
+    | 'SCHEDULED'
+    | 'ACTIVE'
+    | 'IN_PROGRESS'
+    | 'COMPLETED'
+    | 'CANCELLED';
+  cancelled_at?: string;
+  completed_at?: string;
   instant_booking: boolean;
   two_max_back: boolean;
   air_conditioning: boolean;

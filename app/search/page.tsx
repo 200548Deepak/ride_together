@@ -6,6 +6,7 @@ import Link from 'next/link';
 import Header from '@/components/Header';
 import FilterSidebar, { FilterState, DEFAULT_FILTERS, filterAndSortTrips } from '@/components/FilterSidebar';
 import SearchResults from '@/components/SearchResults';
+import MapLocationPickerModal, { SelectedMapLocation } from '@/components/MapLocationPickerModal';
 import { BlaBlaCarSearchResponse, TripSearchItem } from '@/types/blablacar-search';
 
 function SearchResultsContent() {
@@ -14,6 +15,10 @@ function SearchResultsContent() {
 
   const fn = searchParams?.get('fn') ?? '';
   const tn = searchParams?.get('tn') ?? '';
+  const olatParam = searchParams?.get('olat') ?? '';
+  const olngParam = searchParams?.get('olng') ?? '';
+  const dlatParam = searchParams?.get('dlat') ?? '';
+  const dlngParam = searchParams?.get('dlng') ?? '';
   const db = searchParams?.get('db') || new Date().toISOString().split('T')[0];
   const seatsParam = searchParams?.get('seats') || '1';
   const seats = parseInt(seatsParam, 10) || 1;
@@ -26,7 +31,12 @@ function SearchResultsContent() {
   // Search input bar state on search page
   const [originInput, setOriginInput] = useState(fn);
   const [destInput, setDestInput] = useState(tn);
+  const [originLat, setOriginLat] = useState<number | undefined>(() => (olatParam ? Number(olatParam) : undefined));
+  const [originLng, setOriginLng] = useState<number | undefined>(() => (olngParam ? Number(olngParam) : undefined));
+  const [destLat, setDestLat] = useState<number | undefined>(() => (dlatParam ? Number(dlatParam) : undefined));
+  const [destLng, setDestLng] = useState<number | undefined>(() => (dlngParam ? Number(dlngParam) : undefined));
   const [dateInput, setDateInput] = useState(db);
+  const [mapTarget, setMapTarget] = useState<'origin' | 'dest' | null>(null);
 
   const fetchTrips = useCallback(async () => {
     try {
@@ -38,6 +48,14 @@ function SearchResultsContent() {
       });
       if (fn.trim()) queryParams.set('fn', fn.trim());
       if (tn.trim()) queryParams.set('tn', tn.trim());
+      if (olatParam && olngParam) {
+        queryParams.set('olat', olatParam);
+        queryParams.set('olng', olngParam);
+      }
+      if (dlatParam && dlngParam) {
+        queryParams.set('dlat', dlatParam);
+        queryParams.set('dlng', dlngParam);
+      }
       if (db) queryParams.set('db', db);
 
       const res = await fetch(`/api/search?${queryParams.toString()}`);
@@ -52,12 +70,16 @@ function SearchResultsContent() {
     } finally {
       setLoading(false);
     }
-  }, [fn, tn, db, seats]);
+  }, [fn, tn, olatParam, olngParam, dlatParam, dlngParam, db, seats]);
 
   useEffect(() => {
     fetchTrips();
     setOriginInput(fn);
     setDestInput(tn);
+    setOriginLat(olatParam ? Number(olatParam) : undefined);
+    setOriginLng(olngParam ? Number(olngParam) : undefined);
+    setDestLat(dlatParam ? Number(dlatParam) : undefined);
+    setDestLng(dlngParam ? Number(dlngParam) : undefined);
     setDateInput(db);
 
     const handleRidePublished = () => {
@@ -65,7 +87,7 @@ function SearchResultsContent() {
     };
     window.addEventListener('ride-published', handleRidePublished);
     return () => window.removeEventListener('ride-published', handleRidePublished);
-  }, [fetchTrips, fn, tn, db]);
+  }, [fetchTrips, fn, tn, olatParam, olngParam, dlatParam, dlngParam, db]);
 
   // Extract raw trips from backend response
   const allTrips: TripSearchItem[] = (searchResponse?.resultsContent?.searchItems?.filter(
@@ -94,7 +116,29 @@ function SearchResultsContent() {
       db: dateInput,
       seats: String(seats)
     });
+    if (originLat !== undefined && originLng !== undefined) {
+      query.set('olat', originLat.toFixed(6));
+      query.set('olng', originLng.toFixed(6));
+    }
+    if (destLat !== undefined && destLng !== undefined) {
+      query.set('dlat', destLat.toFixed(6));
+      query.set('dlng', destLng.toFixed(6));
+    }
     router.push(`/search?${query.toString()}`);
+  };
+
+  const handleMapLocationConfirmed = (loc: SelectedMapLocation) => {
+    const label = loc.city || loc.address;
+    if (mapTarget === 'origin') {
+      setOriginInput(label);
+      setOriginLat(loc.lat);
+      setOriginLng(loc.lng);
+    } else if (mapTarget === 'dest') {
+      setDestInput(label);
+      setDestLat(loc.lat);
+      setDestLng(loc.lng);
+    }
+    setMapTarget(null);
   };
 
   return (
@@ -108,26 +152,58 @@ function SearchResultsContent() {
             onSubmit={handleSearchSubmit}
             className="flex flex-col md:flex-row items-center gap-2 bg-[#f4f7f8] p-2 rounded-2xl border border-gray-200"
           >
-            <div className="flex-1 flex items-center px-3.5 py-2.5 bg-white rounded-xl w-full border border-gray-100">
-              <span className="text-[#708c91] mr-2">📍</span>
+            <div className="flex-1 flex items-center px-3.5 py-2 bg-white rounded-xl w-full border border-gray-100 gap-2">
+              <span className="text-[#708c91]">📍</span>
               <input
                 type="text"
                 value={originInput}
-                onChange={(e) => setOriginInput(e.target.value)}
+                onChange={(e) => {
+                  setOriginInput(e.target.value);
+                  setOriginLat(undefined);
+                  setOriginLng(undefined);
+                }}
                 placeholder="Leaving from"
                 className="w-full bg-transparent text-sm font-bold text-[#054752] focus:outline-none"
               />
+              <button
+                type="button"
+                onClick={() => setMapTarget('origin')}
+                title="Select Leaving from on map"
+                className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                  originLat !== undefined
+                    ? 'bg-[#00aff5] text-white'
+                    : 'bg-cyan-50 text-[#00aff5] hover:bg-cyan-100'
+                }`}
+              >
+                {originLat !== undefined ? '📍 Pin' : '🗺️ Map'}
+              </button>
             </div>
 
-            <div className="flex-1 flex items-center px-3.5 py-2.5 bg-white rounded-xl w-full border border-gray-100">
-              <span className="text-[#00aff5] mr-2">📍</span>
+            <div className="flex-1 flex items-center px-3.5 py-2 bg-white rounded-xl w-full border border-gray-100 gap-2">
+              <span className="text-[#00aff5]">📍</span>
               <input
                 type="text"
                 value={destInput}
-                onChange={(e) => setDestInput(e.target.value)}
+                onChange={(e) => {
+                  setDestInput(e.target.value);
+                  setDestLat(undefined);
+                  setDestLng(undefined);
+                }}
                 placeholder="Going to"
                 className="w-full bg-transparent text-sm font-bold text-[#054752] focus:outline-none"
               />
+              <button
+                type="button"
+                onClick={() => setMapTarget('dest')}
+                title="Select Going to on map"
+                className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                  destLat !== undefined
+                    ? 'bg-[#00aff5] text-white'
+                    : 'bg-cyan-50 text-[#00aff5] hover:bg-cyan-100'
+                }`}
+              >
+                {destLat !== undefined ? '📍 Pin' : '🗺️ Map'}
+              </button>
             </div>
 
             <div className="flex-none md:w-44 flex items-center px-3.5 py-2.5 bg-white rounded-xl w-full border border-gray-100">
@@ -182,6 +258,15 @@ function SearchResultsContent() {
           </main>
         </div>
       </div>
+
+      <MapLocationPickerModal
+        isOpen={mapTarget !== null}
+        onClose={() => setMapTarget(null)}
+        onConfirmLocation={handleMapLocationConfirmed}
+        initialLat={mapTarget === 'origin' ? originLat : mapTarget === 'dest' ? destLat : undefined}
+        initialLng={mapTarget === 'origin' ? originLng : mapTarget === 'dest' ? destLng : undefined}
+        title={mapTarget === 'origin' ? 'Select Leaving From Location' : 'Select Going To Location'}
+      />
     </div>
   );
 }

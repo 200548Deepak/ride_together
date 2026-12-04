@@ -10,6 +10,7 @@ import {
   generateDeterministicUserId,
   AppUser
 } from '../lib/supabaseClient';
+import { setAuth } from '../lib/authClient';
 
 export interface LoginModalProps {
   isOpen: boolean;
@@ -74,15 +75,28 @@ export default function LoginModal({
       };
     };
 
-    // 1. Fallback mode if Supabase credentials are not configured in .env.local
+    // 1. Authenticate via JWT backend when Supabase credentials are not configured in .env.local
     if (!isSupabaseConfigured()) {
-      setTimeout(() => {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: email.trim(), password }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          setErrorMessage(data.error || 'Invalid email or password.');
+          setLoading(false);
+          return;
+        }
+        setAuth(data.user, data.token, data.refreshToken);
         setLoading(false);
-        const loggedUser = createSimulatedUser();
-        saveLocalUser(loggedUser);
-        if (onSuccess) onSuccess(loggedUser);
+        if (onSuccess) onSuccess(data.user);
         handleClose();
-      }, 500);
+      } catch (err: any) {
+        setErrorMessage(err?.message || 'Unable to log in right now.');
+        setLoading(false);
+      }
       return;
     }
 

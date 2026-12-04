@@ -74,6 +74,13 @@ export async function POST(req: NextRequest) {
       sameSite: 'lax'
     });
 
+    response.cookies.set('refresh_token', refreshToken, {
+      httpOnly: false,
+      path: '/',
+      maxAge: 30 * 24 * 60 * 60,
+      sameSite: 'lax'
+    });
+
     return response;
   } catch (error: any) {
     console.error('Login error:', error);

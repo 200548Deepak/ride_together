@@ -71,7 +71,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error(data.error || 'Failed to register account.');
         }
 
-        setAuth(data.user, data.token);
+        setAuth(data.user, data.token, data.refreshToken);
         if (onSuccess) onSuccess(data.user);
         onClose();
       } else {
@@ -94,7 +94,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           throw new Error(data.error || 'Invalid email or password.');
         }
 
-        setAuth(data.user, data.token);
+        setAuth(data.user, data.token, data.refreshToken);
         if (onSuccess) onSuccess(data.user);
         onClose();
       }

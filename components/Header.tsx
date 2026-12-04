@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { getAuthUser, clearAuth, onAuthChange, AuthUser } from '@/lib/authClient';
+import { getAuthUser, clearAuth, onAuthChange, ensureValidAuthToken, AuthUser } from '@/lib/authClient';
 import AuthModal from './AuthModal';
 
 export const Header: React.FC = () => {
@@ -15,7 +15,22 @@ export const Header: React.FC = () => {
   const [unreadCount, setUnreadCount] = useState<number>(0);
 
   useEffect(() => {
-    setCurrentUser(getAuthUser());
+    const verifySession = async () => {
+      const existing = getAuthUser();
+      if (existing) {
+        const validToken = await ensureValidAuthToken();
+        if (!validToken) {
+          clearAuth();
+          setCurrentUser(null);
+          return;
+        }
+        setCurrentUser(getAuthUser());
+      } else {
+        setCurrentUser(null);
+      }
+    };
+
+    verifySession();
     const unsub = onAuthChange(u => setCurrentUser(u));
 
     // Fetch unread notification count
@@ -93,6 +108,14 @@ export const Header: React.FC = () => {
             </Link>
 
             <Link
+              href="/myride"
+              className="hidden md:flex items-center gap-1.5 px-3.5 py-2 rounded-full font-bold text-sm text-[#054752] hover:bg-slate-50 transition-colors"
+            >
+              <span>🎫</span>
+              <span>My Rides</span>
+            </Link>
+
+            <Link
               href="/offer-seats/departure"
               className="flex items-center gap-1.5 px-4 py-2 rounded-full font-bold text-sm text-[#00aff5] hover:bg-cyan-50 border border-transparent hover:border-cyan-100 transition-colors"
             >
@@ -156,12 +179,21 @@ export const Header: React.FC = () => {
                     </div>
 
                     <Link
+                      href="/myride"
+                      onClick={() => setIsMenuOpen(false)}
+                      className="w-full text-left px-4 py-2.5 text-sm font-semibold text-[#054752] hover:bg-slate-50 flex items-center gap-2.5"
+                    >
+                      <span>🎫</span>
+                      <span>My Rides</span>
+                    </Link>
+
+                    <Link
                       href="/driver"
                       onClick={() => setIsMenuOpen(false)}
                       className="w-full text-left px-4 py-2.5 text-sm font-semibold text-[#054752] hover:bg-slate-50 flex items-center gap-2.5"
                     >
                       <span>🚗</span>
-                      <span>Your Rides & Bookings</span>
+                      <span>Driver Dashboard</span>
                     </Link>
 
                     <Link

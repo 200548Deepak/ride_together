@@ -29,9 +29,13 @@ export interface SearchQueryRequest {
   /** Origin coordinates */
   from_lat?: number;
   from_lng?: number;
+  olat?: number;
+  olng?: number;
   /** Destination coordinates */
   to_lat?: number;
   to_lng?: number;
+  dlat?: number;
+  dlng?: number;
 
   /** Sorting options: 'dep_time:asc' | 'price:asc' | 'dep_dist:asc' | 'arr_dist:asc' | 'duration:asc' */
   sort?: 'dep_time:asc' | 'price:asc' | 'dep_dist:asc' | 'arr_dist:asc' | 'duration:asc';

@@ -69,11 +69,18 @@ export async function POST(req: NextRequest) {
       refreshToken
     });
 
-    // Set secure auth cookie
+    // Set secure auth cookies
     response.cookies.set('auth_token', accessToken, {
       httpOnly: false, // Accessible to client scripts if needed
       path: '/',
       maxAge: 7 * 24 * 60 * 60,
+      sameSite: 'lax'
+    });
+
+    response.cookies.set('refresh_token', refreshToken, {
+      httpOnly: false,
+      path: '/',
+      maxAge: 30 * 24 * 60 * 60,
       sameSite: 'lax'
     });
 

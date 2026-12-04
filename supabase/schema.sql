@@ -136,7 +136,9 @@ CREATE TABLE IF NOT EXISTS public.rides (
     currency VARCHAR(10) DEFAULT 'INR',             -- INR / ₹
 
     -- Status
-    status VARCHAR(20) DEFAULT 'SCHEDULED' CHECK (status IN ('SCHEDULED', 'ACTIVE', 'COMPLETED', 'CANCELLED')),
+    status TEXT DEFAULT 'upcoming' CHECK (status IN ('upcoming', 'ongoing', 'completed', 'cancelled')),
+    cancelled_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
 
     -- BlaBlaCar Preferences & Amenities
     instant_booking BOOLEAN DEFAULT TRUE,          -- AUTOMATIC_APPROVAL
@@ -174,13 +176,40 @@ CREATE TABLE IF NOT EXISTS public.bookings (
     seats_booked INTEGER DEFAULT 1 CHECK (seats_booked > 0),    -- Alias for compatibility
     total_price NUMERIC(10, 2) NOT NULL CHECK (total_price >= 0),
     currency VARCHAR(10) DEFAULT 'INR',
-    status VARCHAR(20) DEFAULT 'confirmed' CHECK (status IN ('pending', 'confirmed', 'cancelled', 'PENDING', 'CONFIRMED', 'CANCELLED')),
+    status VARCHAR(20) DEFAULT 'confirmed' CHECK (status IN ('pending', 'confirmed', 'completed', 'cancelled', 'PENDING', 'CONFIRMED', 'COMPLETED', 'CANCELLED')),
     payment_method VARCHAR(20) DEFAULT 'CASH' CHECK (payment_method IN ('CASH', 'ONLINE', 'CARD')),
+    cancelled_at TIMESTAMPTZ,
+    cancelled_by UUID REFERENCES public.users(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- View: public.trips as an alias for public.rides
+-- Idempotent column migrations for existing deployments
+ALTER TABLE public.rides ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+ALTER TABLE public.rides ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'rides' AND column_name = 'status'
+    ) THEN
+        ALTER TABLE public.rides ADD COLUMN status TEXT DEFAULT 'upcoming';
+    END IF;
+END $$;
+ALTER TABLE public.rides DROP CONSTRAINT IF EXISTS rides_status_check;
+UPDATE public.rides SET status = 'upcoming' WHERE status IN ('SCHEDULED', 'ACTIVE', 'active') OR status IS NULL;
+UPDATE public.rides SET status = 'ongoing' WHERE status IN ('IN_PROGRESS', 'ongoing');
+UPDATE public.rides SET status = 'cancelled' WHERE status = 'CANCELLED';
+UPDATE public.rides SET status = 'completed' WHERE status = 'COMPLETED';
+ALTER TABLE public.rides ALTER COLUMN status SET DEFAULT 'upcoming';
+ALTER TABLE public.rides ADD CONSTRAINT rides_status_check CHECK (status IN ('upcoming', 'ongoing', 'completed', 'cancelled'));
+
+ALTER TABLE public.bookings DROP CONSTRAINT IF EXISTS bookings_status_check;
+ALTER TABLE public.bookings ADD CONSTRAINT bookings_status_check CHECK (status IN ('pending', 'confirmed', 'completed', 'cancelled', 'PENDING', 'CONFIRMED', 'COMPLETED', 'CANCELLED'));
+ALTER TABLE public.bookings ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+ALTER TABLE public.bookings ADD COLUMN IF NOT EXISTS cancelled_by UUID REFERENCES public.users(id) ON DELETE SET NULL;
+
+-- View: public.trips as an alias for public.rides (exposes status, cancelled_at, completed_at)
 CREATE OR REPLACE VIEW public.trips AS 
 SELECT 
     r.*,
@@ -221,10 +250,20 @@ ALTER TABLE public.vehicles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.rides ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bookings ENABLE ROW LEVEL SECURITY;
 
--- Anyone can search and read scheduled rides
+-- Anyone can search and read upcoming/ongoing rides
+DROP POLICY IF EXISTS "Public read for scheduled rides" ON public.rides;
 CREATE POLICY "Public read for scheduled rides"
     ON public.rides FOR SELECT
-    USING (status = 'SCHEDULED');
+    USING (status IN ('upcoming', 'ongoing'));
+
+-- Passengers can also read rides they booked (including cancelled rides)
+DROP POLICY IF EXISTS "Passengers view booked rides" ON public.rides;
+CREATE POLICY "Passengers view booked rides"
+    ON public.rides FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM public.bookings b
+        WHERE b.trip_id = rides.id AND b.passenger_id = auth.uid()
+    ));
 
 -- Public users read
 CREATE POLICY "Public read users"
@@ -288,8 +327,10 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 AS $$
 DECLARE
+    v_driver_id UUID;
     v_available_seats INTEGER;
     v_instant_booking BOOLEAN;
+    v_ride_status TEXT;
     v_booking_status TEXT;
     v_booking_id UUID;
     v_new_available_seats INTEGER;
@@ -300,15 +341,19 @@ DECLARE
 BEGIN
     -- 1. Lock the ride row to prevent race conditions during concurrent bookings
     SELECT 
+        driver_id,
         available_seats, 
-        instant_booking, 
+        instant_booking,
+        status,
         departure_city, 
         arrival_city, 
         departure_time, 
         arrival_time
     INTO 
+        v_driver_id,
         v_available_seats, 
         v_instant_booking,
+        v_ride_status,
         v_departure_city,
         v_arrival_city,
         v_departure_time,
@@ -322,6 +367,22 @@ BEGIN
             'success', false,
             'code', 'RIDE_NOT_FOUND',
             'error', 'Trip not found or does not exist.'
+        );
+    END IF;
+
+    IF v_driver_id = p_passenger_id THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'SELF_BOOKING_NOT_ALLOWED',
+            'error', 'Drivers cannot book seats on their own published ride.'
+        );
+    END IF;
+
+    IF v_ride_status NOT IN ('upcoming', 'ongoing') THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'RIDE_NOT_ACTIVE',
+            'error', 'This ride is no longer open for booking (completed or cancelled).'
         );
     END IF;
 
@@ -396,6 +457,333 @@ BEGIN
             'remaining_seats', v_new_available_seats
         ),
         'message', 'Reservation created successfully'
+    );
+END;
+$$;
+
+-- ====================================================================
+-- ATOMIC BOOKING CANCELLATION FUNCTION
+-- ====================================================================
+
+CREATE OR REPLACE FUNCTION public.cancel_booking_atomic(
+    p_booking_id UUID,
+    p_actor_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_booking RECORD;
+    v_ride RECORD;
+    v_prev_status TEXT;
+    v_seats_reserved INTEGER;
+    v_seats_restored INTEGER := 0;
+    v_new_available_seats INTEGER;
+    v_cancelled_at TIMESTAMPTZ := NOW();
+BEGIN
+    -- 1. Lock the booking row
+    SELECT *
+    INTO v_booking
+    FROM public.bookings
+    WHERE id = p_booking_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'BOOKING_NOT_FOUND',
+            'error', 'Booking not found.'
+        );
+    END IF;
+
+    -- 2. Lock the associated ride row
+    SELECT *
+    INTO v_ride
+    FROM public.rides
+    WHERE id = COALESCE(v_booking.trip_id, v_booking.ride_id)
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'RIDE_NOT_FOUND',
+            'error', 'Associated ride not found.'
+        );
+    END IF;
+
+    -- 3. Verify caller is either the booking's passenger or the ride's driver
+    IF v_booking.passenger_id <> p_actor_id AND v_ride.driver_id <> p_actor_id THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'FORBIDDEN',
+            'error', 'You do not have permission to cancel this booking.'
+        );
+    END IF;
+
+    v_prev_status := LOWER(v_booking.status);
+    IF v_prev_status = 'completed' OR v_ride.status = 'completed' OR v_ride.arrival_time <= NOW() THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'RIDE_COMPLETED',
+            'error', 'Cannot cancel a booking once the ride has finished or been completed.'
+        );
+    END IF;
+
+    IF v_prev_status = 'cancelled' THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'ALREADY_CANCELLED',
+            'error', 'This booking has already been cancelled.'
+        );
+    END IF;
+
+    v_seats_reserved := COALESCE(v_booking.seats_reserved, v_booking.seats_booked, 1);
+
+    -- 4. Mark the booking as cancelled
+    UPDATE public.bookings
+    SET status = 'cancelled',
+        cancelled_at = v_cancelled_at,
+        cancelled_by = p_actor_id,
+        updated_at = v_cancelled_at
+    WHERE id = p_booking_id;
+
+    -- 5. Restore seats back to the ride if seats were confirmed (and ride is upcoming/ongoing)
+    v_new_available_seats := v_ride.available_seats;
+    IF v_prev_status = 'confirmed' AND v_ride.status IN ('upcoming', 'ongoing') THEN
+        UPDATE public.rides
+        SET available_seats = LEAST(total_seats, available_seats + v_seats_reserved),
+            updated_at = v_cancelled_at
+        WHERE id = v_ride.id
+        RETURNING available_seats INTO v_new_available_seats;
+
+        v_seats_restored := GREATEST(0, v_new_available_seats - v_ride.available_seats);
+    END IF;
+
+    RETURN jsonb_build_object(
+        'success', true,
+        'booking', jsonb_build_object(
+            'id', v_booking.id,
+            'trip_id', v_ride.id,
+            'passenger_id', v_booking.passenger_id,
+            'seats_reserved', v_seats_reserved,
+            'status', 'cancelled',
+            'cancelled_at', v_cancelled_at,
+            'cancelled_by', p_actor_id
+        ),
+        'ride', jsonb_build_object(
+            'id', v_ride.id,
+            'status', v_ride.status,
+            'available_seats', v_new_available_seats,
+            'total_seats', v_ride.total_seats
+        ),
+        'seats_restored', v_seats_restored,
+        'message', 'Booking cancelled successfully.'
+    );
+END;
+$$;
+
+-- ====================================================================
+-- ATOMIC RIDE CANCELLATION FUNCTION
+-- ====================================================================
+
+CREATE OR REPLACE FUNCTION public.cancel_ride_atomic(
+    p_ride_id UUID,
+    p_driver_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_ride RECORD;
+    v_cancelled_at TIMESTAMPTZ := NOW();
+    v_cancelled_bookings JSONB;
+BEGIN
+    -- 1. Lock the ride row
+    SELECT *
+    INTO v_ride
+    FROM public.rides
+    WHERE id = p_ride_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'RIDE_NOT_FOUND',
+            'error', 'Ride not found.'
+        );
+    END IF;
+
+    -- 2. Verify ride ownership
+    IF v_ride.driver_id <> p_driver_id THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'FORBIDDEN',
+            'error', 'Only the driver who published this ride can cancel it.'
+        );
+    END IF;
+
+    IF v_ride.status = 'completed' OR v_ride.arrival_time <= NOW() THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'RIDE_COMPLETED',
+            'error', 'Cannot cancel a ride that has already finished or been completed.'
+        );
+    END IF;
+
+    IF v_ride.status = 'cancelled' THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'ALREADY_CANCELLED',
+            'error', 'This ride has already been cancelled.'
+        );
+    END IF;
+
+    -- 3. Mark the ride as cancelled and zero out available seats
+    UPDATE public.rides
+    SET status = 'cancelled',
+        available_seats = 0,
+        cancelled_at = v_cancelled_at,
+        updated_at = v_cancelled_at
+    WHERE id = p_ride_id;
+
+    -- 4. Cascade cancellation to all active (non-cancelled, non-completed) bookings on this ride
+    WITH updated AS (
+        UPDATE public.bookings
+        SET status = 'cancelled',
+            cancelled_at = v_cancelled_at,
+            cancelled_by = p_driver_id,
+            updated_at = v_cancelled_at
+        WHERE (trip_id = p_ride_id OR ride_id = p_ride_id)
+          AND LOWER(status) NOT IN ('cancelled', 'completed')
+        RETURNING id, trip_id, passenger_id, seats_reserved, total_price, currency, status, cancelled_at, cancelled_by
+    )
+    SELECT COALESCE(jsonb_agg(to_jsonb(updated)), '[]'::jsonb)
+    INTO v_cancelled_bookings
+    FROM updated;
+
+    RETURN jsonb_build_object(
+        'success', true,
+        'ride', jsonb_build_object(
+            'id', v_ride.id,
+            'driver_id', v_ride.driver_id,
+            'departure_city', v_ride.departure_city,
+            'arrival_city', v_ride.arrival_city,
+            'status', 'cancelled',
+            'available_seats', 0,
+            'cancelled_at', v_cancelled_at
+        ),
+        'affected_bookings', v_cancelled_bookings,
+        'affected_bookings_count', jsonb_array_length(v_cancelled_bookings),
+        'message', 'Ride and all active passenger bookings have been cancelled.'
+    );
+END;
+$$;
+
+-- ====================================================================
+-- ATOMIC RIDE COMPLETION FUNCTION
+-- ====================================================================
+
+CREATE OR REPLACE FUNCTION public.complete_ride_atomic(
+    p_ride_id UUID,
+    p_driver_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $$
+DECLARE
+    v_ride RECORD;
+    v_completed_at TIMESTAMPTZ := NOW();
+    v_updated_bookings JSONB;
+BEGIN
+    -- 1. Lock the ride row
+    SELECT *
+    INTO v_ride
+    FROM public.rides
+    WHERE id = p_ride_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'RIDE_NOT_FOUND',
+            'error', 'Ride not found.'
+        );
+    END IF;
+
+    -- 2. Verify ride ownership
+    IF v_ride.driver_id <> p_driver_id THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'FORBIDDEN',
+            'error', 'Only the driver who published this ride can mark it as completed.'
+        );
+    END IF;
+
+    IF v_ride.status = 'cancelled' THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'RIDE_CANCELLED',
+            'error', 'Cancelled rides cannot be marked as completed.'
+        );
+    END IF;
+
+    IF v_ride.status = 'completed' THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'code', 'ALREADY_COMPLETED',
+            'error', 'This ride is already completed.'
+        );
+    END IF;
+
+    -- 3. Mark the ride as completed and zero out available_seats
+    UPDATE public.rides
+    SET status = 'completed',
+        completed_at = v_completed_at,
+        available_seats = 0,
+        updated_at = v_completed_at
+    WHERE id = p_ride_id;
+
+    -- 4. Mark all confirmed bookings as 'completed', and expire/cancel lingering 'pending' requests
+    WITH updated AS (
+        UPDATE public.bookings
+        SET status = CASE
+                WHEN LOWER(status) = 'confirmed' THEN 'completed'
+                ELSE 'cancelled'
+            END,
+            cancelled_at = CASE
+                WHEN LOWER(status) = 'pending' THEN v_completed_at
+                ELSE cancelled_at
+            END,
+            cancelled_by = CASE
+                WHEN LOWER(status) = 'pending' THEN p_driver_id
+                ELSE cancelled_by
+            END,
+            updated_at = v_completed_at
+        WHERE (trip_id = p_ride_id OR ride_id = p_ride_id)
+          AND LOWER(status) IN ('confirmed', 'pending')
+        RETURNING id, trip_id, passenger_id, seats_reserved, total_price, currency, status, cancelled_at, updated_at
+    )
+    SELECT COALESCE(jsonb_agg(to_jsonb(updated)), '[]'::jsonb)
+    INTO v_updated_bookings
+    FROM updated;
+
+    RETURN jsonb_build_object(
+        'success', true,
+        'ride', jsonb_build_object(
+            'id', v_ride.id,
+            'driver_id', v_ride.driver_id,
+            'departure_city', v_ride.departure_city,
+            'arrival_city', v_ride.arrival_city,
+            'status', 'completed',
+            'available_seats', 0,
+            'completed_at', v_completed_at
+        ),
+        'updated_bookings', v_updated_bookings,
+        'updated_bookings_count', jsonb_array_length(v_updated_bookings),
+        'message', 'Ride marked as completed.'
     );
 END;
 $$;
@@ -505,7 +893,8 @@ BEGIN
     FROM public.rides r
     JOIN public.profiles p ON r.driver_id = p.id
     LEFT JOIN public.vehicles v ON r.vehicle_id = v.id
-    WHERE r.status = 'SCHEDULED'
+    WHERE r.status IN ('upcoming', 'ongoing')
+      AND r.arrival_time > NOW()
       AND r.available_seats >= p_seats
       AND r.departure_time::date = p_departure_date
       -- City or coordinate matching for Departure

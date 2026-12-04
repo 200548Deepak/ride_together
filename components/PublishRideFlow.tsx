@@ -2,9 +2,16 @@
 
 import React, { useState, useEffect } from 'react';
 import { getSupabaseClient, isSupabaseConfigured, getLocalUser } from '@/lib/supabaseClient';
-import { getAuthToken, getAuthUser } from '@/lib/authClient';
+import { getAuthUser, ensureValidAuthToken, getAuthHeaders, clearAuth } from '@/lib/authClient';
 import { CreateRideRequest } from '@/types/ride';
 import DeparturePlaceAutocomplete from './DeparturePlaceAutocomplete';
+import MapLocationPickerModal, { SelectedMapLocation } from './MapLocationPickerModal';
+
+interface StopoverDraft {
+  location_name: string;
+  latitude?: number;
+  longitude?: number;
+}
 
 interface PublishRideFlowProps {
   onSuccess?: (createdRide: any) => void;
@@ -34,10 +41,23 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
   // Form state
   const [departureCity, setDepartureCity] = useState('');
   const [departureLocation, setDepartureLocation] = useState('');
+  const [departureLat, setDepartureLat] = useState<number | undefined>(undefined);
+  const [departureLon, setDepartureLon] = useState<number | undefined>(undefined);
   const [arrivalCity, setArrivalCity] = useState('');
   const [arrivalLocation, setArrivalLocation] = useState('');
-  const [stopovers, setStopovers] = useState<string[]>([]);
+  const [arrivalLat, setArrivalLat] = useState<number | undefined>(undefined);
+  const [arrivalLon, setArrivalLon] = useState<number | undefined>(undefined);
+  const [stopovers, setStopovers] = useState<StopoverDraft[]>([]);
   const [newStopover, setNewStopover] = useState('');
+
+  // Map picker modal state
+  const [mapPickerTarget, setMapPickerTarget] = useState<
+    | { type: 'departure' }
+    | { type: 'arrival' }
+    | { type: 'stopover-new' }
+    | { type: 'stopover-edit'; index: number }
+    | null
+  >(null);
 
   const [departureDate, setDepartureDate] = useState(() => {
     const today = new Date();
@@ -69,15 +89,29 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
   const [currentUser, setCurrentUser] = useState<{ id: string; name?: string; email?: string } | null>(null);
 
   useEffect(() => {
-    // 1. Initial hydration from local demo storage
-    const local = getLocalUser();
-    if (local) {
-      setCurrentUser({
-        id: local.id,
-        name: local.name || local.email?.split('@')[0] || 'Driver',
-        email: local.email
-      });
-    }
+    const syncPublishUser = async () => {
+      const validToken = await ensureValidAuthToken();
+      const jwtUser = getAuthUser();
+      const local = getLocalUser();
+
+      if (!validToken) {
+        if (jwtUser || local) clearAuth();
+        setCurrentUser(null);
+        return;
+      }
+
+      if (jwtUser) {
+        setCurrentUser({ id: jwtUser.id, name: jwtUser.name, email: jwtUser.email });
+      } else if (local) {
+        setCurrentUser({
+          id: local.id,
+          name: local.name || local.email?.split('@')[0] || 'Driver',
+          email: local.email
+        });
+      }
+    };
+
+    syncPublishUser();
 
     // 2. Supabase auth check if configured
     if (isSupabaseConfigured()) {
@@ -95,43 +129,82 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
 
     // 3. Update if user logs in during the flow
     const handleAuthChange = () => {
-      const updated = getLocalUser();
-      if (updated) {
-        setCurrentUser({
-          id: updated.id,
-          name: updated.name || updated.email?.split('@')[0] || 'Driver',
-          email: updated.email
-        });
-      }
+      syncPublishUser();
     };
     window.addEventListener('auth-change', handleAuthChange);
+    window.addEventListener('auth-changed', handleAuthChange);
 
     // 4. Initial prefill from URL or sessionStorage (e.g. from /offer-seats/departure)
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const urlDepCity = params.get('dep_city') || sessionStorage.getItem('ride_together_publish_departure_city');
       const urlDepAddr = params.get('dep_addr') || sessionStorage.getItem('ride_together_publish_departure_address');
+      const storedLat = sessionStorage.getItem('ride_together_publish_departure_lat');
+      const storedLon = sessionStorage.getItem('ride_together_publish_departure_lon');
       const urlStep = params.get('step');
 
       if (urlDepCity) {
         setDepartureCity(urlDepCity);
         if (urlDepAddr) setDepartureLocation(urlDepAddr);
+        if (storedLat && storedLon) {
+          setDepartureLat(Number(storedLat));
+          setDepartureLon(Number(storedLon));
+        }
         if (urlStep === '2') setCurrentStep(2);
       }
     }
 
-    return () => window.removeEventListener('auth-change', handleAuthChange);
+    return () => {
+      window.removeEventListener('auth-change', handleAuthChange);
+      window.removeEventListener('auth-changed', handleAuthChange);
+    };
   }, []);
 
   const handleAddStopover = () => {
-    if (newStopover.trim() && !stopovers.includes(newStopover.trim())) {
-      setStopovers(prev => [...prev, newStopover.trim()]);
+    const trimmed = newStopover.trim();
+    if (trimmed && !stopovers.some(s => s.location_name.toLowerCase() === trimmed.toLowerCase())) {
+      setStopovers(prev => [...prev, { location_name: trimmed }]);
       setNewStopover('');
     }
   };
 
   const handleRemoveStopover = (index: number) => {
     setStopovers(prev => prev.filter((_, i) => i !== index));
+  };
+
+  const handleMapLocationConfirmed = (loc: SelectedMapLocation) => {
+    if (!mapPickerTarget) return;
+
+    if (mapPickerTarget.type === 'departure') {
+      setDepartureCity(loc.city);
+      setDepartureLocation(loc.address);
+      setDepartureLat(loc.lat);
+      setDepartureLon(loc.lng);
+      setCurrentStep(2);
+    } else if (mapPickerTarget.type === 'arrival') {
+      setArrivalCity(loc.city);
+      setArrivalLocation(loc.address);
+      setArrivalLat(loc.lat);
+      setArrivalLon(loc.lng);
+      setCurrentStep(3);
+    } else if (mapPickerTarget.type === 'stopover-new') {
+      const label = loc.address || loc.city;
+      setStopovers(prev => [
+        ...prev,
+        { location_name: label, latitude: loc.lat, longitude: loc.lng },
+      ]);
+      setNewStopover('');
+    } else if (mapPickerTarget.type === 'stopover-edit') {
+      const targetIdx = mapPickerTarget.index;
+      setStopovers(prev =>
+        prev.map((item, idx) =>
+          idx === targetIdx
+            ? { location_name: loc.address || loc.city, latitude: loc.lat, longitude: loc.lng }
+            : item
+        )
+      );
+    }
+    setMapPickerTarget(null);
   };
 
   const canProceed = () => {
@@ -187,9 +260,13 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
         driver_email: currentUser.email || undefined,
         departure_city: departureCity,
         departure_location_name: departureLocation || `${departureCity} City Center`,
+        departure_lat: departureLat,
+        departure_lon: departureLon,
         departure_time: depDateTime.toISOString(),
         arrival_city: arrivalCity,
         arrival_location_name: arrivalLocation || `${arrivalCity} Main Stand`,
+        arrival_lat: arrivalLat,
+        arrival_lon: arrivalLon,
         arrival_time: new Date(depDateTime.getTime() + 2.5 * 60 * 60 * 1000).toISOString(),
         total_seats: totalSeats,
         price_amount: priceAmount,
@@ -205,16 +282,14 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
         vehicle_color: vehicleColor,
         license_plate: licensePlate,
         waypoints: stopovers.map((wp, idx) => ({
-          location_name: wp,
+          location_name: wp.location_name,
+          latitude: wp.latitude,
+          longitude: wp.longitude,
           stop_order: idx + 1
         }))
       };
 
-      const token = getAuthToken();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
+      const headers = await getAuthHeaders();
 
       const res = await fetch('/api/rides', {
         method: 'POST',
@@ -373,32 +448,64 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
           <div className="space-y-6">
             {/* Step 1: Departure Location */}
             {currentStep === 1 && (
-              <DeparturePlaceAutocomplete
-                mode="departure"
-                title="Where are you leaving from?"
-                defaultValue={departureLocation || departureCity}
-                embedded={true}
-                onSelectLocation={(loc) => {
-                  setDepartureCity(loc.city);
-                  setDepartureLocation(loc.address);
-                  setCurrentStep(2);
-                }}
-              />
+              <div className="space-y-4">
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setMapPickerTarget({ type: 'departure' })}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-[#00aff5] text-[#00aff5] hover:bg-cyan-50 font-bold text-xs transition-colors cursor-pointer"
+                  >
+                    <span>🗺️</span>
+                    <span>Select on Map</span>
+                  </button>
+                </div>
+                <DeparturePlaceAutocomplete
+                  mode="departure"
+                  title="Where are you leaving from?"
+                  defaultValue={departureLocation || departureCity}
+                  embedded={true}
+                  onSelectLocation={(loc) => {
+                    setDepartureCity(loc.city);
+                    setDepartureLocation(loc.address);
+                    if (loc.latitude !== undefined && loc.longitude !== undefined) {
+                      setDepartureLat(loc.latitude);
+                      setDepartureLon(loc.longitude);
+                    }
+                    setCurrentStep(2);
+                  }}
+                />
+              </div>
             )}
 
             {/* Step 2: Arrival Location */}
             {currentStep === 2 && (
-              <DeparturePlaceAutocomplete
-                mode="arrival"
-                title="Where are you heading?"
-                defaultValue={arrivalLocation || arrivalCity}
-                embedded={true}
-                onSelectLocation={(loc) => {
-                  setArrivalCity(loc.city);
-                  setArrivalLocation(loc.address);
-                  setCurrentStep(3);
-                }}
-              />
+              <div className="space-y-4">
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setMapPickerTarget({ type: 'arrival' })}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full border border-[#00aff5] text-[#00aff5] hover:bg-cyan-50 font-bold text-xs transition-colors cursor-pointer"
+                  >
+                    <span>🗺️</span>
+                    <span>Select on Map</span>
+                  </button>
+                </div>
+                <DeparturePlaceAutocomplete
+                  mode="arrival"
+                  title="Where are you heading?"
+                  defaultValue={arrivalLocation || arrivalCity}
+                  embedded={true}
+                  onSelectLocation={(loc) => {
+                    setArrivalCity(loc.city);
+                    setArrivalLocation(loc.address);
+                    if (loc.latitude !== undefined && loc.longitude !== undefined) {
+                      setArrivalLat(loc.latitude);
+                      setArrivalLon(loc.longitude);
+                    }
+                    setCurrentStep(3);
+                  }}
+                />
+              </div>
             )}
 
             {/* Step 3: Stopovers (Waypoints) */}
@@ -426,21 +533,39 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
                     </span>
                     <div className="divide-y divide-gray-100 border border-gray-200 rounded-2xl overflow-hidden">
                       {stopovers.map((stop, idx) => (
-                        <div key={idx} className="p-3.5 bg-white flex items-center justify-between">
-                          <div className="flex items-center gap-2.5">
-                            <span className="w-6 h-6 rounded-full bg-[#00aff5]/10 text-[#00aff5] font-bold text-xs flex items-center justify-center">
+                        <div key={idx} className="p-3.5 bg-white flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span className="w-6 h-6 rounded-full bg-[#00aff5]/10 text-[#00aff5] font-bold text-xs flex items-center justify-center shrink-0">
                               {idx + 1}
                             </span>
-                            <span className="text-sm font-bold text-[#054752]">{stop}</span>
+                            <div className="min-w-0">
+                              <span className="text-sm font-bold text-[#054752] block truncate">
+                                {stop.location_name}
+                              </span>
+                              {stop.latitude !== undefined && stop.longitude !== undefined && (
+                                <span className="text-[11px] font-mono text-[#708c91]">
+                                  {stop.latitude.toFixed(4)}, {stop.longitude.toFixed(4)}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveStopover(idx)}
-                            className="text-gray-400 hover:text-red-500 p-1"
-                            aria-label="Remove stopover"
-                          >
-                            ✕
-                          </button>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setMapPickerTarget({ type: 'stopover-edit', index: idx })}
+                              className="px-3 py-1 rounded-full border border-cyan-200 text-[#00aff5] hover:bg-cyan-50 text-xs font-bold transition-colors cursor-pointer"
+                            >
+                              🗺️ Map
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveStopover(idx)}
+                              className="text-gray-400 hover:text-red-500 p-1"
+                              aria-label="Remove stopover"
+                            >
+                              ✕
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -448,7 +573,7 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
                 )}
 
                 {/* Add Stopover Input */}
-                <div className="flex gap-2">
+                <div className="flex flex-col sm:flex-row gap-2">
                   <input
                     type="text"
                     placeholder="e.g. Mandya, Ramanagara, Channapatna"
@@ -462,13 +587,22 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
                     }}
                     className="flex-1 px-4 py-3 rounded-2xl border border-gray-300 focus:outline-none focus:ring-2 focus:ring-[#00aff5] text-sm text-[#054752]"
                   />
-                  <button
-                    type="button"
-                    onClick={handleAddStopover}
-                    className="px-5 py-3 rounded-2xl bg-[#00aff5] text-white font-bold text-sm hover:bg-[#0098d6] transition-colors"
-                  >
-                    Add
-                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setMapPickerTarget({ type: 'stopover-new' })}
+                      className="px-4 py-3 rounded-2xl border border-[#00aff5] text-[#00aff5] hover:bg-cyan-50 font-bold text-xs sm:text-sm transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      🗺️ Select on Map
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAddStopover}
+                      className="px-5 py-3 rounded-2xl bg-[#00aff5] text-white font-bold text-sm hover:bg-[#0098d6] transition-colors cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -797,6 +931,37 @@ export const PublishRideFlow: React.FC<PublishRideFlowProps> = ({
           </div>
         )}
       </div>
+
+      <MapLocationPickerModal
+        isOpen={mapPickerTarget !== null}
+        onClose={() => setMapPickerTarget(null)}
+        onConfirmLocation={handleMapLocationConfirmed}
+        initialLat={
+          mapPickerTarget?.type === 'departure'
+            ? departureLat
+            : mapPickerTarget?.type === 'arrival'
+              ? arrivalLat
+              : mapPickerTarget?.type === 'stopover-edit'
+                ? stopovers[mapPickerTarget.index]?.latitude
+                : undefined
+        }
+        initialLng={
+          mapPickerTarget?.type === 'departure'
+            ? departureLon
+            : mapPickerTarget?.type === 'arrival'
+              ? arrivalLon
+              : mapPickerTarget?.type === 'stopover-edit'
+                ? stopovers[mapPickerTarget.index]?.longitude
+                : undefined
+        }
+        title={
+          mapPickerTarget?.type === 'departure'
+            ? 'Select Departure on Map'
+            : mapPickerTarget?.type === 'arrival'
+              ? 'Select Arrival on Map'
+              : 'Select Stopover on Map'
+        }
+      />
     </div>
   );
 };

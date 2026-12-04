@@ -3,9 +3,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import Link from 'next/link';
 import { getSupabaseClient, isSupabaseConfigured, getLocalUser, removeLocalUser } from '@/lib/supabaseClient';
-import { getAuthToken, getAuthUser } from '@/lib/authClient';
+import { getAuthToken, getAuthUser, clearAuth, ensureValidAuthToken, getAuthHeaders } from '@/lib/authClient';
+import { getNormalizedRideStatus } from '@/lib/rideLifecycle';
 import { DriverRideItem, DriverRideBooking } from '@/types/ride';
 import PublishRideFlow from './PublishRideFlow';
+import MyBookings from './MyBookings';
 
 interface DriverDashboardProps {
   onOpenLogin?: () => void;
@@ -17,23 +19,35 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
   
   // Dashboard view mode: 'driver' (offered rides) | 'passenger' (my bookings)
   const [mode, setMode] = useState<'driver' | 'passenger'>('driver');
-  const [activeTab, setActiveTab] = useState<'upcoming' | 'past'>('upcoming');
+  const [activeTab, setActiveTab] = useState<'upcoming' | 'ongoing' | 'completed'>('upcoming');
   const [isLoading, setIsLoading] = useState(true);
   const [isPublishOpen, setIsPublishOpen] = useState(false);
   const [user, setUser] = useState<{ id: string; name?: string; email?: string } | null>(null);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
 
+  // Driver Ride Cancellation Modal State
+  const [rideToCancel, setRideToCancel] = useState<DriverRideItem | null>(null);
+  const [isCancellingRide, setIsCancellingRide] = useState(false);
+  const [cancelRideError, setCancelRideError] = useState<string | null>(null);
+
+  // Driver Ride Completion Modal State
+  const [rideToComplete, setRideToComplete] = useState<DriverRideItem | null>(null);
+  const [isCompletingRide, setIsCompletingRide] = useState(false);
+  const [completeRideError, setCompleteRideError] = useState<string | null>(null);
+
   const supabase = getSupabaseClient();
+
+  const resolveAuthHeaders = useCallback(async () => {
+    return getAuthHeaders();
+  }, []);
 
   const fetchDashboardData = useCallback(async (userId?: string, userEmail?: string) => {
     try {
       setIsLoading(true);
 
       if (userId || userEmail) {
-        const token = getAuthToken();
-        const headers: Record<string, string> = {};
-        if (token) headers['Authorization'] = `Bearer ${token}`;
+        const headers = await getAuthHeaders();
 
         // 1. Fetch rides published by this user as driver ONLY
         const rideParams = new URLSearchParams();
@@ -83,17 +97,31 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
       }
     }
 
-    const loadCurrentUser = () => {
+    const loadCurrentUser = async () => {
+      const validToken = await ensureValidAuthToken();
+      const jwtUser = getAuthUser();
       const local = getLocalUser();
-      if (local) {
-        const u = {
-          id: local.id,
-          name: local.name || local.email?.split('@')[0] || 'Member',
-          email: local.email
-        };
-        setUser(u);
-        fetchDashboardData(u.id, u.email);
-        return u;
+
+      // Only treat user as authenticated if a valid JWT/Supabase token exists
+      if (!validToken) {
+        if (jwtUser || local) {
+          clearAuth();
+        }
+        setUser(null);
+        fetchDashboardData();
+        return null;
+      }
+
+      const active = jwtUser
+        ? { id: jwtUser.id, name: jwtUser.name, email: jwtUser.email }
+        : local
+        ? { id: local.id, name: local.name || local.email?.split('@')[0] || 'Member', email: local.email }
+        : null;
+
+      if (active) {
+        setUser(active);
+        fetchDashboardData(active.id, active.email);
+        return active;
       } else {
         setUser(null);
         fetchDashboardData();
@@ -121,8 +149,9 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
 
     // 3. Listen for dynamic ride publication and authentication state changes
     const handleRidePublished = () => {
+      const jwtUser = getAuthUser();
       const local = getLocalUser();
-      fetchDashboardData(local?.id, local?.email);
+      fetchDashboardData(jwtUser?.id || local?.id, jwtUser?.email || local?.email);
     };
 
     const handleAuthChange = () => {
@@ -131,12 +160,102 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
 
     window.addEventListener('ride-published', handleRidePublished);
     window.addEventListener('auth-change', handleAuthChange);
+    window.addEventListener('auth-changed', handleAuthChange);
 
     return () => {
       window.removeEventListener('ride-published', handleRidePublished);
       window.removeEventListener('auth-change', handleAuthChange);
+      window.removeEventListener('auth-changed', handleAuthChange);
     };
   }, [fetchDashboardData, supabase.auth]);
+
+  const handleConfirmCancelRide = async () => {
+    if (!rideToCancel) return;
+    setIsCancellingRide(true);
+    setCancelRideError(null);
+    setFeedbackMessage(null);
+
+    try {
+      const headers = await resolveAuthHeaders();
+      const res = await fetch(`/api/rides/${encodeURIComponent(rideToCancel.id)}/cancel`, {
+        method: 'POST',
+        headers,
+      });
+
+      const data = await res.json();
+      if (res.status === 401) {
+        clearAuth();
+        setUser(null);
+        setRideToCancel(null);
+        setFeedbackMessage('Your login session expired. Please sign in again to cancel this ride.');
+        if (onOpenLogin) onOpenLogin();
+        return;
+      }
+
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to cancel ride. Please try again.');
+      }
+
+      const affectedCount = data.affected_bookings_count ?? 0;
+      setFeedbackMessage(
+        affectedCount > 0
+          ? `Ride ${rideToCancel.departure_city} ➔ ${rideToCancel.arrival_city} cancelled. ${affectedCount} passenger booking${affectedCount === 1 ? '' : 's'} automatically cancelled.`
+          : `Ride ${rideToCancel.departure_city} ➔ ${rideToCancel.arrival_city} has been cancelled.`
+      );
+      setRideToCancel(null);
+
+      if (user) {
+        await fetchDashboardData(user.id, user.email);
+      }
+    } catch (err: unknown) {
+      setCancelRideError(err instanceof Error ? err.message : 'Unable to cancel ride.');
+    } finally {
+      setIsCancellingRide(false);
+    }
+  };
+
+  const handleConfirmCompleteRide = async () => {
+    if (!rideToComplete) return;
+    setIsCompletingRide(true);
+    setCompleteRideError(null);
+    setFeedbackMessage(null);
+
+    try {
+      const headers = await resolveAuthHeaders();
+      const res = await fetch(`/api/rides/${encodeURIComponent(rideToComplete.id)}/complete`, {
+        method: 'POST',
+        headers,
+      });
+
+      const data = await res.json();
+      if (res.status === 401) {
+        clearAuth();
+        setUser(null);
+        setRideToComplete(null);
+        setFeedbackMessage('Your login session expired. Please sign in again to complete this ride.');
+        if (onOpenLogin) onOpenLogin();
+        return;
+      }
+
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to mark ride as completed. Please try again.');
+      }
+
+      setFeedbackMessage(
+        `Ride ${rideToComplete.departure_city} ➔ ${rideToComplete.arrival_city} marked as completed! It is now read-only.`
+      );
+      setRideToComplete(null);
+      setActiveTab('completed');
+
+      if (user) {
+        await fetchDashboardData(user.id, user.email);
+      }
+    } catch (err: unknown) {
+      setCompleteRideError(err instanceof Error ? err.message : 'Unable to complete ride.');
+    } finally {
+      setIsCompletingRide(false);
+    }
+  };
 
   const handleBookingAction = async (bookingId: string, status: 'confirmed' | 'cancelled') => {
     setActionLoadingId(bookingId);
@@ -170,17 +289,42 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
     }
   };
 
-  const now = new Date();
-  const upcomingRides = rides.filter(r => new Date(r.departure_time) >= now);
-  const pastRides = rides.filter(r => new Date(r.departure_time) < now);
-  const displayedRides = activeTab === 'upcoming' ? upcomingRides : pastRides;
+  const upcomingRides = rides.filter(r => {
+    const lifecycle = getNormalizedRideStatus(r);
+    if (lifecycle === 'upcoming') return true;
+    if (lifecycle === 'cancelled') {
+      const arrMs = new Date(r.arrival_time).getTime();
+      return Number.isNaN(arrMs) || arrMs > Date.now();
+    }
+    return false;
+  });
+  const ongoingRides = rides.filter(r => getNormalizedRideStatus(r) === 'ongoing');
+  const completedRides = rides.filter(r => {
+    const lifecycle = getNormalizedRideStatus(r);
+    if (lifecycle === 'completed') return true;
+    if (lifecycle === 'cancelled') {
+      const arrMs = new Date(r.arrival_time).getTime();
+      return !Number.isNaN(arrMs) && arrMs <= Date.now();
+    }
+    return false;
+  });
+
+  const activeUpcomingCount = rides.filter(r => {
+    const s = getNormalizedRideStatus(r);
+    return s === 'upcoming' || s === 'ongoing';
+  }).length;
+  const displayedRides =
+    activeTab === 'upcoming' ? upcomingRides : activeTab === 'ongoing' ? ongoingRides : completedRides;
 
   // Aggregate Stats
   const totalRidesCount = rides.length;
-  const totalBookings = rides.reduce((acc, r) => acc + (r.bookings?.filter(b => b.status === 'confirmed').length || 0), 0);
+  const totalBookings = rides.reduce(
+    (acc, r) => acc + (r.bookings?.filter(b => b.status === 'confirmed' || b.status === 'completed').length || 0),
+    0
+  );
   const totalEarnings = rides.reduce((acc, r) => {
     const rideEarnings = (r.bookings || [])
-      .filter(b => b.status === 'confirmed')
+      .filter(b => b.status === 'confirmed' || b.status === 'completed')
       .reduce((sum, b) => sum + Number(b.total_price), 0);
     return acc + rideEarnings;
   }, 0);
@@ -251,6 +395,7 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
               <button
                 type="button"
                 onClick={() => {
+                  clearAuth();
                   removeLocalUser();
                   if (isSupabaseConfigured()) {
                     supabase.auth.signOut().catch(() => {});
@@ -383,7 +528,7 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
                   {totalRidesCount}
                 </div>
                 <div className="text-xs text-[#708c91] mt-1">
-                  {upcomingRides.length} active scheduled
+                  {activeUpcomingCount} active scheduled
                 </div>
               </div>
 
@@ -412,29 +557,40 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
               </div>
             </div>
 
-            {/* Sub-tabs: Upcoming vs Past */}
-            <div className="flex items-center gap-2 border-b border-gray-200">
+            {/* Sub-tabs: Upcoming vs Ongoing vs Completed */}
+            <div className="flex items-center gap-2 border-b border-gray-200 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setActiveTab('upcoming')}
-                className={`pb-3 px-4 font-bold text-sm border-b-2 transition-colors cursor-pointer ${
+                className={`pb-3 px-4 font-bold text-sm border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
                   activeTab === 'upcoming'
                     ? 'border-[#00aff5] text-[#00aff5]'
                     : 'border-transparent text-[#708c91] hover:text-[#054752]'
                 }`}
               >
-                Upcoming Rides ({upcomingRides.length})
+                Upcoming ({upcomingRides.length})
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('past')}
-                className={`pb-3 px-4 font-bold text-sm border-b-2 transition-colors cursor-pointer ${
-                  activeTab === 'past'
+                onClick={() => setActiveTab('ongoing')}
+                className={`pb-3 px-4 font-bold text-sm border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+                  activeTab === 'ongoing'
                     ? 'border-[#00aff5] text-[#00aff5]'
                     : 'border-transparent text-[#708c91] hover:text-[#054752]'
                 }`}
               >
-                Past Rides ({pastRides.length})
+                Ongoing ({ongoingRides.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('completed')}
+                className={`pb-3 px-4 font-bold text-sm border-b-2 transition-colors cursor-pointer whitespace-nowrap ${
+                  activeTab === 'completed'
+                    ? 'border-[#00aff5] text-[#00aff5]'
+                    : 'border-transparent text-[#708c91] hover:text-[#054752]'
+                }`}
+              >
+                Completed ({completedRides.length})
               </button>
             </div>
 
@@ -470,19 +626,73 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
                   const depDate = new Date(ride.departure_time);
                   const arrDate = new Date(ride.arrival_time);
                   const bookings = ride.bookings || [];
+                  const lifecycle = getNormalizedRideStatus(ride);
+                  const isRideCancelled = lifecycle === 'cancelled';
+                  const isRideCompleted = lifecycle === 'completed';
+                  const isOngoing = lifecycle === 'ongoing';
+                  const canModifyRide = lifecycle === 'upcoming' || lifecycle === 'ongoing';
 
                   return (
                     <div
                       key={ride.id}
-                      className="bg-white rounded-3xl border border-gray-100 shadow-sm overflow-hidden hover:shadow-md transition-shadow"
+                      className={`bg-white rounded-3xl border shadow-sm overflow-hidden transition-shadow ${
+                        isRideCancelled
+                          ? 'border-red-200 opacity-95'
+                          : isRideCompleted
+                          ? 'border-slate-200 bg-slate-50/40'
+                          : 'border-gray-100 hover:shadow-md'
+                      }`}
                     >
+                      {isRideCancelled && (
+                        <div className="px-6 py-2.5 bg-red-50 border-b border-red-100 flex items-center justify-between text-xs font-bold text-red-700">
+                          <span>⚠ This ride has been cancelled</span>
+                          {ride.cancelled_at && (
+                            <span className="font-medium text-red-500">
+                              Cancelled on {new Date(ride.cancelled_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {isRideCompleted && (
+                        <div className="px-6 py-2.5 bg-emerald-50/70 border-b border-emerald-100 flex items-center justify-between text-xs font-bold text-emerald-800">
+                          <span>✓ Ride completed • Read-only summary</span>
+                          {ride.completed_at && (
+                            <span className="font-medium text-emerald-700">
+                              Finished on {new Date(ride.completed_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       <div className="p-6 border-b border-gray-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
                         <div className="space-y-1">
-                          <div className="text-xs font-bold text-[#00aff5] uppercase tracking-wider">
-                            {depDate.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}
+                          <div className="flex items-center flex-wrap gap-2">
+                            <span className="text-xs font-bold text-[#00aff5] uppercase tracking-wider">
+                              {depDate.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}
+                            </span>
+                            <span
+                              className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider ${
+                                isRideCancelled
+                                  ? 'bg-red-100 text-red-700 border border-red-200'
+                                  : isRideCompleted
+                                  ? 'bg-slate-200 text-slate-700 border border-slate-300'
+                                  : isOngoing
+                                  ? 'bg-cyan-100 text-[#007bb0] border border-cyan-200'
+                                  : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              }`}
+                            >
+                              {isRideCancelled
+                                ? 'CANCELLED'
+                                : isRideCompleted
+                                ? 'COMPLETED'
+                                : isOngoing
+                                ? 'ONGOING'
+                                : 'UPCOMING'}
+                            </span>
                           </div>
 
-                          <div className="text-xl font-black text-[#054752] flex items-center gap-2">
+                          <div className={`text-xl font-black flex items-center gap-2 ${isRideCancelled ? 'text-slate-500 line-through' : 'text-[#054752]'}`}>
                             <span>{ride.departure_city}</span>
                             <span className="text-[#00aff5]">➔</span>
                             <span>{ride.arrival_city}</span>
@@ -493,22 +703,53 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-4">
+                        <div className="flex items-center flex-wrap gap-3">
                           <div className="text-right">
                             <div className="text-2xl font-black text-[#054752]">
                               ₹{ride.price_amount}
                             </div>
-                            <div className="text-xs font-semibold text-emerald-600">
-                              {ride.available_seats} seat{ride.available_seats === 1 ? '' : 's'} left
+                            <div className={`text-xs font-semibold ${isRideCancelled ? 'text-red-600' : isRideCompleted ? 'text-slate-500' : 'text-emerald-600'}`}>
+                              {isRideCancelled
+                                ? '0 seats (cancelled)'
+                                : isRideCompleted
+                                ? 'Trip finished'
+                                : `${ride.available_seats} seat${ride.available_seats === 1 ? '' : 's'} left`}
                             </div>
                           </div>
 
+                          {canModifyRide && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCompleteRideError(null);
+                                  setRideToComplete(ride);
+                                }}
+                                className="py-2 px-4 rounded-full font-bold text-xs bg-emerald-600 hover:bg-emerald-700 text-white transition-colors shadow-xs cursor-pointer"
+                              >
+                                Complete Ride
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCancelRideError(null);
+                                  setRideToCancel(ride);
+                                }}
+                                className="py-2 px-4 rounded-full font-bold text-xs border border-red-200 text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                              >
+                                Cancel Ride
+                              </button>
+                            </>
+                          )}
+
                           <Link
                             href={`/trip/${ride.multimodal_id || ride.id}`}
-                            className="p-2.5 text-[#00aff5] hover:bg-cyan-50 rounded-full transition-colors border border-cyan-100"
-                            title="View public ride page"
+                            className="py-2 px-4 rounded-full font-bold text-xs text-[#00aff5] hover:bg-cyan-50 transition-colors border border-cyan-200 inline-flex items-center gap-1.5"
+                            title="View Ride"
                           >
-                            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <span>View Ride</span>
+                            <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
                             </svg>
                           </Link>
@@ -562,6 +803,8 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
                                     className={`text-xs font-bold px-3 py-1 rounded-full ${
                                       b.status === 'confirmed'
                                         ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                        : b.status === 'completed'
+                                        ? 'bg-slate-100 text-slate-700 border border-slate-300'
                                         : b.status === 'pending'
                                         ? 'bg-amber-50 text-amber-700 border border-amber-200'
                                         : 'bg-red-50 text-red-600 border border-red-200'
@@ -570,7 +813,7 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
                                     {b.status.toUpperCase()}
                                   </span>
 
-                                  {b.status === 'pending' && (
+                                  {canModifyRide && b.status === 'pending' && (
                                     <div className="flex items-center gap-2">
                                       <button
                                         type="button"
@@ -608,105 +851,163 @@ export const DriverDashboard: React.FC<DriverDashboardProps> = ({ onOpenLogin })
         {/* MODE 2: PASSENGER BOOKED RIDES                           */}
         {/* ======================================================== */}
         {mode === 'passenger' && (
-          <div className="space-y-6">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-xl font-extrabold text-[#054752]">My Bookings as a Rider</h2>
-                <p className="text-xs text-[#708c91]">All your reserved carpool journeys across India</p>
-              </div>
-              <Link
-                href="/search"
-                className="py-2.5 px-5 rounded-full font-bold text-white bg-[#00aff5] hover:bg-[#0098d6] transition text-xs"
-              >
-                + Book Another Ride
-              </Link>
-            </div>
-
-            {isLoading ? (
-              <div className="space-y-4">
-                {[1, 2].map(n => (
-                  <div key={n} className="bg-white rounded-3xl p-6 border border-gray-100 shadow-sm animate-pulse h-32" />
-                ))}
-              </div>
-            ) : passengerBookings.length === 0 ? (
-              <div className="bg-white rounded-3xl p-12 text-center border border-gray-100 shadow-sm">
-                <div className="w-16 h-16 rounded-full bg-cyan-50 text-[#00aff5] flex items-center justify-center text-3xl mx-auto mb-4">
-                  🎫
-                </div>
-                <h3 className="text-lg font-bold text-[#054752]">No passenger reservations yet</h3>
-                <p className="text-sm text-[#708c91] max-w-md mx-auto mt-1 mb-6">
-                  Browse rides published by verified drivers, reserve your seat in seconds, and travel comfortably.
-                </p>
-                <div className="flex items-center justify-center gap-3">
-                  <Link
-                    href="/search"
-                    className="py-3 px-6 rounded-full font-bold text-white bg-[#00aff5] hover:bg-[#0098d6] transition-colors shadow text-sm"
-                  >
-                    Find & Book Rides
-                  </Link>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {passengerBookings.map(b => {
-                  const ride = b.rides;
-                  const depDate = ride?.departure_time ? new Date(ride.departure_time) : new Date();
-
-                  return (
-                    <div
-                      key={b.id}
-                      className="bg-white rounded-3xl border border-gray-100 p-6 shadow-sm hover:shadow-md transition flex flex-col md:flex-row md:items-center justify-between gap-4"
-                    >
-                      <div className="space-y-1.5">
-                        <div className="flex items-center gap-2">
-                          <span className={`text-xs font-bold px-2.5 py-0.5 rounded-full ${
-                            b.status === 'confirmed' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
-                          }`}>
-                            {b.status.toUpperCase()}
-                          </span>
-                          <span className="text-xs text-[#708c91]">
-                            {depDate.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })}
-                          </span>
-                        </div>
-
-                        <div className="text-xl font-black text-[#054752] flex items-center gap-2">
-                          <span>{ride?.departure_city || 'Origin'}</span>
-                          <span className="text-[#00aff5]">➔</span>
-                          <span>{ride?.arrival_city || 'Destination'}</span>
-                        </div>
-
-                        <div className="text-xs text-[#708c91]">
-                          Driver: <strong className="text-[#054752]">{ride?.driver?.name || 'Verified Driver'}</strong> • {b.seats_reserved} seat{b.seats_reserved > 1 ? 's' : ''} reserved
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-4">
-                        <div className="text-right">
-                          <div className="text-2xl font-black text-[#054752]">
-                            ₹{b.total_price}
-                          </div>
-                          <div className="text-xs text-[#708c91]">
-                            Payment: {b.payment_method}
-                          </div>
-                        </div>
-
-                        {ride?.id && (
-                          <Link
-                            href={`/trip/${ride.id}`}
-                            className="py-2.5 px-5 rounded-full font-bold text-xs bg-[#00aff5] text-white hover:bg-[#008ecc] transition shadow-sm"
-                          >
-                            View Itinerary
-                          </Link>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          <MyBookings
+            embedded
+            bookings={passengerBookings}
+            isLoading={isLoading}
+            onRefresh={() => {
+              if (user) fetchDashboardData(user.id, user.email);
+            }}
+            onOpenLogin={onOpenLogin}
+          />
         )}
       </div>
+
+      {/* Cancel Ride Confirmation Modal */}
+      {rideToCancel && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-gray-100 p-6 sm:p-7 space-y-5 animate-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between gap-3">
+              <div className="w-12 h-12 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center text-xl font-black shrink-0">
+                !
+              </div>
+              <button
+                type="button"
+                onClick={() => !isCancellingRide && setRideToCancel(null)}
+                className="p-1.5 rounded-full hover:bg-slate-100 text-[#708c91]"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div>
+              <h3 className="text-xl font-black text-[#054752]">
+                Cancel this ride?
+              </h3>
+              <p className="text-sm text-[#708c91] mt-1.5 leading-relaxed">
+                You are about to cancel your ride from{' '}
+                <strong className="text-[#054752]">
+                  {rideToCancel.departure_city} ➔ {rideToCancel.arrival_city}
+                </strong>{' '}
+                on{' '}
+                <strong className="text-[#054752]">
+                  {new Date(rideToCancel.departure_time).toLocaleDateString('en-IN', {
+                    weekday: 'short',
+                    day: 'numeric',
+                    month: 'short',
+                  })}
+                </strong>
+                .
+              </p>
+
+              {(() => {
+                const activeCount = (rideToCancel.bookings || []).filter(
+                  (b) => b.status === 'confirmed' || b.status === 'pending'
+                ).length;
+                if (activeCount > 0) {
+                  return (
+                    <div className="mt-3 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold">
+                      {activeCount} active passenger booking{activeCount > 1 ? 's' : ''} will be automatically cancelled and passengers will see the cancellation immediately.
+                    </div>
+                  );
+                }
+                return null;
+              })()}
+            </div>
+
+            {cancelRideError && (
+              <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-red-600 text-xs font-semibold">
+                {cancelRideError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isCancellingRide}
+                onClick={() => setRideToCancel(null)}
+                className="py-2.5 px-5 rounded-full font-bold text-xs text-[#054752] hover:bg-slate-100 transition cursor-pointer"
+              >
+                Keep Ride
+              </button>
+              <button
+                type="button"
+                disabled={isCancellingRide}
+                onClick={handleConfirmCancelRide}
+                className="py-2.5 px-6 rounded-full font-bold text-xs text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 transition shadow-sm cursor-pointer flex items-center gap-2"
+              >
+                {isCancellingRide ? 'Cancelling...' : 'Yes, Cancel Ride'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Complete Ride Confirmation Modal */}
+      {rideToComplete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-gray-100 p-6 sm:p-7 space-y-5 animate-in zoom-in-95 duration-150">
+            <div className="flex items-start justify-between gap-3">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center text-xl font-black shrink-0">
+                ✓
+              </div>
+              <button
+                type="button"
+                onClick={() => !isCompletingRide && setRideToComplete(null)}
+                className="p-1.5 rounded-full hover:bg-slate-100 text-[#708c91]"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div>
+              <h3 className="text-xl font-black text-[#054752]">
+                Mark ride as completed?
+              </h3>
+              <p className="text-sm text-[#708c91] mt-1.5 leading-relaxed">
+                Confirm that your trip from{' '}
+                <strong className="text-[#054752]">
+                  {rideToComplete.departure_city} ➔ {rideToComplete.arrival_city}
+                </strong>{' '}
+                has finished. Active confirmed bookings will be completed and cancellations will be permanently locked.
+              </p>
+            </div>
+
+            {completeRideError && (
+              <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-red-600 text-xs font-semibold">
+                {completeRideError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isCompletingRide}
+                onClick={() => setRideToComplete(null)}
+                className="py-2.5 px-5 rounded-full font-bold text-xs text-[#054752] hover:bg-slate-100 transition cursor-pointer"
+              >
+                Not Yet
+              </button>
+              <button
+                type="button"
+                disabled={isCompletingRide}
+                onClick={handleConfirmCompleteRide}
+                className="py-2.5 px-6 rounded-full font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 transition shadow-sm cursor-pointer flex items-center gap-2"
+              >
+                {isCompletingRide ? 'Completing...' : 'Yes, Complete Ride'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

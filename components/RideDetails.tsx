@@ -1,7 +1,9 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { RideDetailsData, BookingResponse } from '@/types/booking';
+import { getAuthUser, ensureValidAuthToken, clearAuth } from '@/lib/authClient';
+import { getLocalUser } from '@/lib/supabaseClient';
 import CheckoutModal from './CheckoutModal';
 
 interface RideDetailsProps {
@@ -20,12 +22,49 @@ export const RideDetails: React.FC<RideDetailsProps> = ({
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [selectedSeats, setSelectedSeats] = useState(1);
   const [bookingConfirmed, setBookingConfirmed] = useState(false);
+  const [currentUser, setCurrentUser] = useState<{ id: string; email?: string; name?: string } | null>(null);
+
+  useEffect(() => {
+    const syncCurrentUser = async () => {
+      const valid = await ensureValidAuthToken();
+      const jwtUser = getAuthUser();
+      const local = getLocalUser();
+      if (!valid) {
+        if (jwtUser || local) clearAuth();
+        setCurrentUser(null);
+        return;
+      }
+      if (jwtUser) {
+        setCurrentUser({ id: jwtUser.id, email: jwtUser.email, name: jwtUser.name });
+      } else if (local) {
+        setCurrentUser({ id: local.id, email: local.email, name: local.name });
+      }
+    };
+    syncCurrentUser();
+    window.addEventListener('auth-change', syncCurrentUser);
+    window.addEventListener('auth-changed', syncCurrentUser);
+    return () => {
+      window.removeEventListener('auth-change', syncCurrentUser);
+      window.removeEventListener('auth-changed', syncCurrentUser);
+    };
+  }, []);
+
+  const isOwnRide = Boolean(
+    currentUser &&
+      ((ride.driver.id && currentUser.id === ride.driver.id) ||
+        (ride.driver.email &&
+          currentUser.email &&
+          ride.driver.email.toLowerCase() === currentUser.email.toLowerCase()))
+  );
 
   const priceFormatted = `₹${(ride.totalPrice?.amount || 500).toFixed(2)}`;
   const availableSeats = ride.available_seats ?? 1;
-  const isSoldOut = availableSeats <= 0;
+  const isRideCancelled = ride.status?.toLowerCase() === 'cancelled';
+  const isRideCompleted = ride.status?.toLowerCase() === 'completed';
+  const isSoldOut = availableSeats <= 0 || isRideCancelled || isRideCompleted;
 
   const handleBookClick = () => {
+    if (isOwnRide) return;
     setIsCheckoutOpen(true);
   };
 
@@ -70,15 +109,45 @@ export const RideDetails: React.FC<RideDetailsProps> = ({
           </p>
         </div>
 
-        {/* Notice Info Message */}
-        <div className="mb-6 bg-cyan-50 border border-cyan-200 rounded-2xl p-4 flex items-start gap-3">
-          <svg className="w-5 h-5 text-[#00aff5] mt-0.5 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-          </svg>
-          <p className="text-sm text-[#054752] font-medium">
-            You&apos;ll need to book this ride first. Then you can choose your return if needed.
-          </p>
-        </div>
+        {/* Cancelled / Completed Ride Warning OR Notice Info Message */}
+        {isRideCancelled ? (
+          <div className="mb-6 bg-red-50 border border-red-200 rounded-2xl p-4 flex items-start gap-3">
+            <span className="w-6 h-6 rounded-full bg-red-600 text-white flex items-center justify-center text-xs font-black flex-shrink-0">
+              !
+            </span>
+            <div>
+              <p className="text-sm text-red-800 font-bold">
+                This ride has been cancelled by the driver
+              </p>
+              <p className="text-xs text-red-700 mt-0.5">
+                New reservations are closed and all active passenger bookings on this trip have been cancelled.
+              </p>
+            </div>
+          </div>
+        ) : isRideCompleted ? (
+          <div className="mb-6 bg-slate-100 border border-slate-200 rounded-2xl p-4 flex items-start gap-3">
+            <span className="w-6 h-6 rounded-full bg-emerald-600 text-white flex items-center justify-center text-xs font-black flex-shrink-0">
+              ✓
+            </span>
+            <div>
+              <p className="text-sm text-[#054752] font-bold">
+                This ride has been completed
+              </p>
+              <p className="text-xs text-[#708c91] mt-0.5">
+                This trip is finished and read-only. Reservations and cancellations are closed.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="mb-6 bg-cyan-50 border border-cyan-200 rounded-2xl p-4 flex items-start gap-3">
+            <svg className="w-5 h-5 text-[#00aff5] mt-0.5 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            <p className="text-sm text-[#054752] font-medium">
+              You&apos;ll need to book this ride first. Then you can choose your return if needed.
+            </p>
+          </div>
+        )}
 
         {/* Grid Layout: Main Timeline & Details (Left) + Sticky Checkout Card (Right) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
@@ -374,24 +443,45 @@ export const RideDetails: React.FC<RideDetailsProps> = ({
                   Available seats
                 </span>
                 <span className={`text-xs font-bold px-3 py-1 rounded-full ${
-                  isSoldOut 
+                  isRideCancelled
+                    ? 'bg-red-50 text-red-600 border border-red-200'
+                    : isRideCompleted
+                    ? 'bg-slate-100 text-slate-700 border border-slate-200'
+                    : isSoldOut 
                     ? 'bg-red-50 text-red-600 border border-red-200' 
                     : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                 }`}>
-                  {isSoldOut ? 'Sold out' : `${availableSeats} seat${availableSeats > 1 ? 's' : ''} left`}
+                  {isRideCancelled ? 'Ride cancelled' : isRideCompleted ? 'Completed' : isSoldOut ? 'Sold out' : `${availableSeats} seat${availableSeats > 1 ? 's' : ''} left`}
                 </span>
               </div>
+
+              {/* Self-booking notice for driver */}
+              {isOwnRide && (
+                <div className="p-3.5 rounded-2xl bg-cyan-50 border border-cyan-200 text-xs text-[#054752] font-semibold">
+                  You published this ride. Drivers cannot book seats on their own trip.
+                </div>
+              )}
 
               {/* Book CTA Button */}
               <button
                 type="button"
                 data-testid="e2e-ride-details-cta-button"
                 onClick={handleBookClick}
-                disabled={isSoldOut}
+                disabled={isSoldOut || isOwnRide}
                 className="w-full py-4 px-6 rounded-full font-bold text-white bg-[#00aff5] hover:bg-[#0098d6] disabled:bg-gray-300 disabled:cursor-not-allowed transition-all shadow-md hover:shadow-lg text-lg flex items-center justify-center gap-2"
               >
-                <span>{isSoldOut ? 'Fully booked' : 'Book'}</span>
-                {!isSoldOut && (
+                <span>
+                  {isRideCancelled
+                    ? 'Ride cancelled'
+                    : isRideCompleted
+                      ? 'Ride completed'
+                      : isOwnRide
+                        ? 'Your published ride'
+                        : isSoldOut
+                          ? 'Fully booked'
+                          : 'Book'}
+                </span>
+                {!isSoldOut && !isOwnRide && (
                   <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M14 5l7 7m0 0l-7 7m7-7H3" />
                   </svg>
@@ -434,10 +524,10 @@ export const RideDetails: React.FC<RideDetailsProps> = ({
             type="button"
             data-testid="e2e-ride-details-cta-button-mobile"
             onClick={handleBookClick}
-            disabled={isSoldOut}
+            disabled={isSoldOut || isOwnRide}
             className="py-3 px-8 rounded-full font-bold text-white bg-[#00aff5] hover:bg-[#0098d6] disabled:bg-gray-300 disabled:cursor-not-allowed shadow transition-all text-base"
           >
-            {isSoldOut ? 'Sold out' : 'Book'}
+            {isRideCancelled ? 'Cancelled' : isRideCompleted ? 'Completed' : isOwnRide ? 'Own ride' : isSoldOut ? 'Sold out' : 'Book'}
           </button>
         </div>
       </div>

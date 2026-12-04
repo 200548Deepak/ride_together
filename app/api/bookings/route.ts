@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabaseClient';
 import { getAuthUserFromRequest } from '@/lib/jwt';
+import { isRideCompletedOrFinished } from '@/lib/rideLifecycle';
 import {
   bookSharedRide,
   getSharedBookingsByPassenger,
@@ -132,6 +133,36 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (storeResult.code === 'SELF_BOOKING_NOT_ALLOWED') {
+      return NextResponse.json<BookingResponse>(
+        {
+          success: false,
+          error: {
+            code: 'SELF_BOOKING_NOT_ALLOWED',
+            message: storeResult.error || 'Drivers cannot book seats on their own published ride.',
+          }
+        },
+        { status: 403 }
+      );
+    }
+
+    if (
+      storeResult.code === 'RIDE_CANCELLED' ||
+      storeResult.code === 'RIDE_COMPLETED' ||
+      storeResult.code === 'NOT_ENOUGH_SEATS'
+    ) {
+      return NextResponse.json<BookingResponse>(
+        {
+          success: false,
+          error: {
+            code: storeResult.code,
+            message: storeResult.error || 'Unable to complete booking reservation.',
+          }
+        },
+        { status: 409 }
+      );
+    }
+
     // 2. Resolve the trip from either trip_id (UUID) or multimodal_id
     let tripQuery = supabase.from('rides').select('*');
     if (trip_id) {
@@ -158,6 +189,20 @@ export async function POST(req: NextRequest) {
           }
         },
         { status: 404 }
+      );
+    }
+
+    // Prevent driver from booking their own ride
+    if (trip.driver_id === passenger_id) {
+      return NextResponse.json<BookingResponse>(
+        {
+          success: false,
+          error: {
+            code: 'SELF_BOOKING_NOT_ALLOWED',
+            message: 'Drivers cannot book seats on their own published ride.'
+          }
+        },
+        { status: 403 }
       );
     }
 
@@ -202,7 +247,7 @@ export async function POST(req: NextRequest) {
                 available_seats: rpcResult.available_seats
               }
             },
-            { status: 409 }
+            { status: rpcResult.code === 'SELF_BOOKING_NOT_ALLOWED' ? 403 : 409 }
           );
         }
 
@@ -333,10 +378,14 @@ export async function GET(req: NextRequest) {
         currency: booking.currency,
         status: booking.status,
         payment_method: booking.payment_method,
+        cancelled_at: booking.cancelled_at,
+        cancelled_by: booking.cancelled_by,
         created_at: booking.created_at,
         passengers: booking.passenger,
         rides: {
           id: ride.id,
+          multimodal_id: ride.multimodal_id,
+          driver_id: ride.driver_id,
           departure_city: ride.departure_city,
           departure_location_name: ride.departure_location_name,
           arrival_city: ride.arrival_city,
@@ -345,6 +394,10 @@ export async function GET(req: NextRequest) {
           arrival_time: ride.arrival_time,
           price_amount: ride.price_amount,
           available_seats: ride.available_seats,
+          total_seats: ride.total_seats,
+          status: ride.status,
+          cancelled_at: ride.cancelled_at,
+          completed_at: ride.completed_at,
           driver: ride.driver,
           vehicle: ride.vehicle,
         }
@@ -364,6 +417,8 @@ export async function GET(req: NextRequest) {
           ),
           rides:trip_id (
             id,
+            multimodal_id,
+            driver_id,
             departure_city,
             departure_location_name,
             arrival_city,
@@ -371,7 +426,18 @@ export async function GET(req: NextRequest) {
             departure_time,
             arrival_time,
             price_amount,
-            available_seats
+            available_seats,
+            total_seats,
+            status,
+            cancelled_at,
+            completed_at,
+            driver:driver_id (
+              id,
+              name,
+              avatar_url,
+              rating,
+              is_verified
+            )
           )
         `);
 
@@ -407,6 +473,7 @@ export async function GET(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const supabase = getSupabaseClient();
+    const jwtUser = getAuthUserFromRequest(req);
     const body = await req.json();
     const { booking_id, status } = body;
 
@@ -417,30 +484,70 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    // Update in shared store
-    updateSharedBookingStatus(booking_id, status);
-
-    // Also update in Supabase if configured
-    if (isSupabaseConfigured()) {
-      try {
-        await supabase
-          .from('bookings')
-          .update({ status, updated_at: new Date().toISOString() })
-          .eq('id', booking_id);
-      } catch (e) {}
-    }
-
-    return NextResponse.json({
-      success: true,
-      booking: { id: booking_id, status },
-      message: `Booking has been ${status}`
-    });
-
     if (!['confirmed', 'cancelled', 'pending'].includes(status)) {
       return NextResponse.json(
         { success: false, error: 'status must be confirmed, cancelled, or pending' },
         { status: 400 }
       );
+    }
+
+    const actorId = jwtUser?.userId;
+
+    // Update in shared store (rejects completed rides/bookings automatically)
+    const storeResult = updateSharedBookingStatus(booking_id, status, actorId);
+
+    if (!storeResult.success && storeResult.code === 'RIDE_COMPLETED') {
+      return NextResponse.json(
+        { success: false, code: storeResult.code, error: storeResult.error },
+        { status: 409 }
+      );
+    }
+
+    if (storeResult.success) {
+      // Sync to Supabase if configured
+      if (isSupabaseConfigured()) {
+        try {
+          if (status === 'cancelled' && actorId) {
+            await supabase.rpc('cancel_booking_atomic', {
+              p_booking_id: booking_id,
+              p_actor_id: actorId,
+            });
+          } else {
+            await supabase
+              .from('bookings')
+              .update({
+                status,
+                ...(status === 'cancelled'
+                  ? { cancelled_at: new Date().toISOString(), cancelled_by: actorId || null }
+                  : {}),
+                updated_at: new Date().toISOString(),
+              })
+              .eq('id', booking_id);
+          }
+        } catch {
+          // ignore Supabase sync errors in hybrid/local mode
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        booking: { id: booking_id, status },
+        message: `Booking has been ${status}`
+      });
+    }
+
+    // If not in shared store and Supabase is configured, update via Supabase directly / RPC
+    if (status === 'cancelled' && actorId && isSupabaseConfigured()) {
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('cancel_booking_atomic', {
+        p_booking_id: booking_id,
+        p_actor_id: actorId,
+      });
+      if (!rpcErr && rpcRes) {
+        if (!rpcRes.success) {
+          return NextResponse.json(rpcRes, { status: rpcRes.code === 'FORBIDDEN' ? 403 : 409 });
+        }
+        return NextResponse.json(rpcRes);
+      }
     }
 
     // Fetch existing booking
@@ -457,6 +564,13 @@ export async function PATCH(req: NextRequest) {
     const previousStatus = booking.status;
     const seatsReserved = booking.seats_reserved || booking.seats_booked || 1;
     const ride = booking.rides;
+
+    if (previousStatus?.toLowerCase() === 'completed' || (ride && isRideCompletedOrFinished(ride))) {
+      return NextResponse.json(
+        { success: false, code: 'RIDE_COMPLETED', error: 'Completed rides and bookings cannot be modified or cancelled.' },
+        { status: 409 }
+      );
+    }
 
     // Update booking status
     const { data: updatedBooking, error: updateErr } = await supabase

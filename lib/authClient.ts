@@ -1,6 +1,6 @@
 'use client';
 
-import { saveLocalUser, removeLocalUser } from './supabaseClient';
+import { saveLocalUser, removeLocalUser, getSupabaseClient, isSupabaseConfigured } from './supabaseClient';
 
 export interface AuthUser {
   id: string;
@@ -16,11 +16,31 @@ export interface AuthUser {
 }
 
 const TOKEN_KEY = 'ride_together_jwt_token';
+const REFRESH_TOKEN_KEY = 'ride_together_refresh_token';
 const USER_KEY = 'ride_together_auth_user';
+
+export function isJwtExpired(token: string, skewSeconds: number = 30): boolean {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return true;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(base64);
+    const payload = JSON.parse(json);
+    if (typeof payload.exp !== 'number') return false;
+    return payload.exp * 1000 <= Date.now() + skewSeconds * 1000;
+  } catch {
+    return true;
+  }
+}
 
 export function getAuthToken(): string | null {
   if (typeof window === 'undefined') return null;
   return localStorage.getItem(TOKEN_KEY) || getCookie('auth_token');
+}
+
+export function getRefreshToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  return localStorage.getItem(REFRESH_TOKEN_KEY) || getCookie('refresh_token');
 }
 
 export function getAuthUser(): AuthUser | null {
@@ -34,9 +54,13 @@ export function getAuthUser(): AuthUser | null {
   }
 }
 
-export function setAuth(user: AuthUser, token: string): void {
+export function setAuth(user: AuthUser, token: string, refreshToken?: string): void {
   if (typeof window === 'undefined') return;
   localStorage.setItem(TOKEN_KEY, token);
+  if (refreshToken) {
+    localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+    setCookie('refresh_token', refreshToken, 30);
+  }
   localStorage.setItem(USER_KEY, JSON.stringify(user));
   setCookie('auth_token', token, 7);
 
@@ -45,7 +69,7 @@ export function setAuth(user: AuthUser, token: string): void {
     id: user.id,
     email: user.email,
     name: user.name,
-    user_metadata: { name: user.name, role: user.role }
+    user_metadata: { name: user.name, role: user.role },
   });
 
   window.dispatchEvent(new CustomEvent('auth-changed', { detail: { user, token } }));
@@ -54,8 +78,10 @@ export function setAuth(user: AuthUser, token: string): void {
 export function clearAuth(): void {
   if (typeof window === 'undefined') return;
   localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(REFRESH_TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
   deleteCookie('auth_token');
+  deleteCookie('refresh_token');
 
   removeLocalUser();
 
@@ -64,6 +90,67 @@ export function clearAuth(): void {
 
 export function isLoggedIn(): boolean {
   return !!getAuthUser();
+}
+
+/**
+ * Ensures we have a non-expired access token (refreshing automatically via /api/auth/refresh
+ * if a refreshToken exists, or falling back to Supabase session access_token when configured).
+ */
+export async function ensureValidAuthToken(): Promise<string | null> {
+  if (typeof window === 'undefined') return null;
+
+  const currentToken = getAuthToken();
+  if (currentToken && !isJwtExpired(currentToken)) {
+    return currentToken;
+  }
+
+  // Try refreshing using refresh token if available
+  const refresh = getRefreshToken();
+  if (refresh && !isJwtExpired(refresh, 0)) {
+    try {
+      const res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: refresh }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && data.token && data.user) {
+          setAuth(data.user, data.token, data.refreshToken);
+          return data.token;
+        }
+      }
+    } catch {
+      // ignore network errors
+    }
+  }
+
+  // Fallback to Supabase access_token if configured
+  if (isSupabaseConfigured()) {
+    try {
+      const supabase = getSupabaseClient();
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.access_token) {
+        return data.session.access_token;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Returns request headers including a fresh Authorization: Bearer <token> when available.
+ */
+export async function getAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const token = await ensureValidAuthToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
 }
 
 export function onAuthChange(callback: (user: AuthUser | null) => void): () => void {

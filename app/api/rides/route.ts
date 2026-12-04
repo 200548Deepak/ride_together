@@ -147,7 +147,7 @@ export async function POST(req: NextRequest) {
       available_seats: seatsNum,
       price_amount: priceNum,
       currency: body.currency || 'INR',
-      status: 'SCHEDULED',
+      status: 'upcoming',
       instant_booking: body.instant_booking ?? true,
       two_max_back: body.two_max_back ?? true,
       air_conditioning: body.air_conditioning ?? true,
@@ -211,7 +211,7 @@ export async function POST(req: NextRequest) {
           available_seats: publishedRide.available_seats,
           price_amount: publishedRide.price_amount,
           currency: publishedRide.currency,
-          status: 'SCHEDULED',
+          status: 'upcoming',
           instant_booking: publishedRide.instant_booking,
           two_max_back: publishedRide.two_max_back,
           air_conditioning: publishedRide.air_conditioning,
@@ -220,6 +220,19 @@ export async function POST(req: NextRequest) {
           pets_allowed: publishedRide.pets_allowed,
           multimodal_id: publishedRide.multimodal_id
         });
+
+        if (publishedRide.waypoints && publishedRide.waypoints.length > 0) {
+          await supabase.from('ride_waypoints').insert(
+            publishedRide.waypoints.map((wp) => ({
+              ride_id: publishedRide.id,
+              stop_order: wp.stop_order,
+              location_name: wp.location_name,
+              latitude: wp.latitude || 12.5,
+              longitude: wp.longitude || 76.8,
+              estimated_arrival: wp.estimated_arrival || publishedRide.departure_time,
+            }))
+          );
+        }
       } catch (dbErr) {
         console.warn('Supabase DB sync note:', dbErr);
       }

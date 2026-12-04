@@ -1,8 +1,9 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import { useRouter } from 'next/navigation';
 import { getSupabaseClient, isSupabaseConfigured, getLocalUser } from '@/lib/supabaseClient';
-import { getAuthToken, getAuthUser } from '@/lib/authClient';
+import { getAuthUser, ensureValidAuthToken, getAuthHeaders, clearAuth } from '@/lib/authClient';
 import { RideDetailsData, PaymentMethod, BookingResponse } from '@/types/booking';
 
 interface CheckoutModalProps {
@@ -22,6 +23,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   onBookingSuccess,
   onOpenLogin
 }) => {
+  const router = useRouter();
   const [seats, setSeats] = useState<number>(initialSeats);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -34,15 +36,28 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setErrorMessage(null);
     setBookingResult(null);
 
-    // 1. Initial local user hydration
-    const local = getLocalUser();
-    if (local) {
-      setUser({
-        id: local.id,
-        email: local.email,
-        name: local.name || local.email?.split('@')[0] || 'Passenger'
-      });
-    }
+    const syncUser = async () => {
+      const validToken = await ensureValidAuthToken();
+      const jwtUser = getAuthUser();
+      const local = getLocalUser();
+
+      if (!validToken) {
+        if (jwtUser || local) clearAuth();
+        setUser(null);
+        return;
+      }
+
+      if (jwtUser) {
+        setUser({ id: jwtUser.id, email: jwtUser.email, name: jwtUser.name });
+      } else if (local) {
+        setUser({
+          id: local.id,
+          email: local.email,
+          name: local.name || local.email?.split('@')[0] || 'Passenger'
+        });
+      }
+    };
+    syncUser();
 
     // 2. Fetch authenticated Supabase user if configured
     if (isSupabaseConfigured()) {
@@ -54,8 +69,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             email: data.user.email,
             name: data.user.user_metadata?.name || data.user.email?.split('@')[0] || 'Passenger'
           });
-        } else if (!local) {
-          setUser(null);
         }
       }).catch(() => { });
     }
@@ -81,6 +94,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
+  const isOwnRide = Boolean(
+    user &&
+      ((ride.driver.id && user.id === ride.driver.id) ||
+        (ride.driver.email && user.email && ride.driver.email.toLowerCase() === user.email.toLowerCase()))
+  );
+
   const handleConfirmBooking = async () => {
     if (!user) {
       if (onOpenLogin) {
@@ -91,17 +110,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return;
     }
 
+    if (isOwnRide) {
+      setErrorMessage('Drivers cannot book seats on their own published ride.');
+      return;
+    }
+
     setIsLoading(true);
     setErrorMessage(null);
 
     try {
-      const token = getAuthToken();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json'
-      };
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
+      const headers = await getAuthHeaders();
 
       const response = await fetch('/api/bookings', {
         method: 'POST',
@@ -149,7 +167,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         {/* Modal Header */}
         <div className="flex items-center justify-between px-6 py-5 border-b border-gray-100 bg-white">
           <h2 className="text-xl font-bold text-[#054752]">
-            {bookingResult ? 'Booking Confirmed' : 'Book your ride'}
+            {bookingResult
+              ? bookingResult.booking?.status === 'pending'
+                ? 'Booking Request Sent'
+                : 'Booking Confirmed'
+              : 'Book your ride'}
           </h2>
           <button
             onClick={onClose}
@@ -166,17 +188,32 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         <div className="p-6 max-h-[80vh] overflow-y-auto">
           {bookingResult ? (
             /* Success State */
-            <div className="text-center py-4 space-y-6">
-              <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto shadow-inner">
+            <div className="text-center py-4 space-y-5">
+              <div className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto shadow-inner ${
+                bookingResult.booking?.status === 'pending'
+                  ? 'bg-amber-100 text-amber-600'
+                  : 'bg-emerald-100 text-emerald-600'
+              }`}>
                 <svg className="w-9 h-9" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
                 </svg>
               </div>
 
-              <div>
-                <h3 className="text-2xl font-bold text-[#054752]">You&apos;re booked! 🎉</h3>
-                <p className="text-[#708c91] text-sm mt-1">
-                  Your reservation is confirmed. We&apos;ve sent the details to your driver {ride.driver.displayName}.
+              <div className="space-y-2">
+                <span className={`inline-block text-xs font-extrabold uppercase tracking-wider px-3 py-1 rounded-full ${
+                  bookingResult.booking?.status === 'pending'
+                    ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                }`}>
+                  Status: {bookingResult.booking?.status === 'pending' ? 'Pending Approval' : 'Confirmed'}
+                </span>
+                <h3 className="text-2xl font-bold text-[#054752]">
+                  {bookingResult.booking?.status === 'pending' ? 'Request submitted!' : "You're booked! 🎉"}
+                </h3>
+                <p className="text-[#708c91] text-sm">
+                  {bookingResult.booking?.status === 'pending'
+                    ? `Your booking request has been sent to ${ride.driver.displayName} for approval.`
+                    : `Your reservation is confirmed. We've sent the details to your driver ${ride.driver.displayName}.`}
                 </p>
               </div>
 
@@ -184,7 +221,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 <div className="flex justify-between items-center text-xs text-[#708c91] uppercase tracking-wider font-semibold">
                   <span>Booking Reference</span>
                   <span className="font-mono text-[#054752] font-bold">
-                    {bookingResult.booking?.id?.slice(0, 8).toUpperCase() || 'RT-CONFIRMED'}
+                    {bookingResult.booking?.id || 'RT-CONFIRMED'}
                   </span>
                 </div>
 
@@ -203,18 +240,28 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </div>
 
                 <div className="flex justify-between items-center border-t border-slate-200/60 pt-2 text-sm font-bold text-[#054752]">
-                  <span>Total Paid (Cash to driver)</span>
+                  <span>Total ({bookingResult.booking?.payment_method || paymentMethod})</span>
                   <span className="text-lg text-emerald-600">₹{totalPrice.toFixed(2)}</span>
                 </div>
               </div>
 
-              <div className="pt-2">
+              <div className="pt-2 space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    router.push('/myride');
+                  }}
+                  className="w-full py-3.5 px-6 rounded-full font-bold text-white bg-[#00aff5] hover:bg-[#0098d6] transition-all shadow-md hover:shadow-lg cursor-pointer"
+                >
+                  View My Bookings (/myride)
+                </button>
                 <button
                   type="button"
                   onClick={onClose}
-                  className="w-full py-3.5 px-6 rounded-full font-bold text-white bg-[#00aff5] hover:bg-[#0098d6] transition-all shadow-md hover:shadow-lg"
+                  className="w-full py-2.5 px-6 rounded-full font-bold text-sm text-[#708c91] hover:text-[#054752] hover:bg-slate-100 transition-colors cursor-pointer"
                 >
-                  Done
+                  Stay on this page
                 </button>
               </div>
             </div>
@@ -364,12 +411,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               )}
 
               {/* Error Message */}
-              {errorMessage && (
+              {(errorMessage || isOwnRide) && (
                 <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-600 text-xs font-semibold flex items-center gap-2">
                   <svg className="w-4 h-4 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
-                  <span>{errorMessage}</span>
+                  <span>{errorMessage || 'Drivers cannot book seats on their own published ride.'}</span>
                 </div>
               )}
 
@@ -377,7 +424,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               <button
                 type="button"
                 onClick={handleConfirmBooking}
-                disabled={isLoading || (ride.available_seats || 0) < 1}
+                disabled={isLoading || isOwnRide || (ride.available_seats || 0) < 1}
                 className="w-full py-4 px-6 rounded-full font-bold text-white bg-[#00aff5] hover:bg-[#0098d6] disabled:bg-gray-300 disabled:cursor-not-allowed transition-all shadow-md hover:shadow-lg flex items-center justify-center gap-2 text-base"
               >
                 {isLoading ? (

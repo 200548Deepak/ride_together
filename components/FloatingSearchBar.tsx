@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { LocationSuggestion } from '@/app/api/location/suggestions/route';
+import MapLocationPickerModal, { SelectedMapLocation } from './MapLocationPickerModal';
 
 interface FloatingSearchBarProps {
   initialDeparture?: string;
@@ -24,6 +25,11 @@ export const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
   // Form State
   const [departure, setDeparture] = useState(initialDeparture);
   const [arrival, setArrival] = useState(initialArrival);
+  const [olat, setOlat] = useState<number | undefined>(undefined);
+  const [olng, setOlng] = useState<number | undefined>(undefined);
+  const [dlat, setDlat] = useState<number | undefined>(undefined);
+  const [dlng, setDlng] = useState<number | undefined>(undefined);
+  const [mapTarget, setMapTarget] = useState<'departure' | 'arrival' | null>(null);
   const [departureDate, setDepartureDate] = useState(() => {
     if (initialDate) return initialDate;
     const today = new Date();
@@ -81,6 +87,8 @@ export const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
     const value = loc.city || loc.main_text;
     setDeparture(value);
     setDepQuery(value);
+    setOlat(undefined);
+    setOlng(undefined);
     setActiveSegment('arrival'); // Auto-advance to arrival
   };
 
@@ -88,7 +96,27 @@ export const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
     const value = loc.city || loc.main_text;
     setArrival(value);
     setArrQuery(value);
+    setDlat(undefined);
+    setDlng(undefined);
     setActiveSegment('date'); // Auto-advance to date
+  };
+
+  const handleMapLocationConfirmed = (loc: SelectedMapLocation) => {
+    const displayLabel = loc.city || loc.address;
+    if (mapTarget === 'departure') {
+      setDeparture(displayLabel);
+      setDepQuery(displayLabel);
+      setOlat(loc.lat);
+      setOlng(loc.lng);
+      setActiveSegment('arrival');
+    } else if (mapTarget === 'arrival') {
+      setArrival(displayLabel);
+      setArrQuery(displayLabel);
+      setDlat(loc.lat);
+      setDlng(loc.lng);
+      setActiveSegment('date');
+    }
+    setMapTarget(null);
   };
 
   const handleSearch = (e: React.FormEvent) => {
@@ -96,6 +124,14 @@ export const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
     const params = new URLSearchParams();
     if (departure.trim()) params.set('fn', departure.trim());
     if (arrival.trim()) params.set('tn', arrival.trim());
+    if (olat !== undefined && olng !== undefined) {
+      params.set('olat', olat.toFixed(6));
+      params.set('olng', olng.toFixed(6));
+    }
+    if (dlat !== undefined && dlng !== undefined) {
+      params.set('dlat', dlat.toFixed(6));
+      params.set('dlng', dlng.toFixed(6));
+    }
     if (departureDate) params.set('db', departureDate);
     if (seats > 0) params.set('seats', seats.toString());
     params.set('search_origin', 'HOME');
@@ -140,16 +176,51 @@ export const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
                 onChange={e => {
                   setDepQuery(e.target.value);
                   setDeparture(e.target.value);
+                  setOlat(undefined);
+                  setOlng(undefined);
                 }}
                 onFocus={() => setActiveSegment('departure')}
                 className="w-full bg-transparent font-bold text-sm sm:text-base text-[#054752] placeholder-[#708c91] outline-none truncate"
               />
             </div>
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation();
+                setActiveSegment(null);
+                setMapTarget('departure');
+              }}
+              title="Select departure on map"
+              aria-label="Select departure on map"
+              className={`shrink-0 px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+                olat !== undefined
+                  ? 'bg-[#00aff5] text-white'
+                  : 'bg-cyan-50 text-[#00aff5] hover:bg-cyan-100'
+              }`}
+            >
+              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+              </svg>
+              <span className="hidden xl:inline">{olat !== undefined ? 'Pin set' : 'Map'}</span>
+            </button>
           </div>
 
           {/* Autocomplete Dropdown */}
           {activeSegment === 'departure' && (
             <div className="absolute left-0 top-full mt-3 w-80 sm:w-96 bg-white rounded-2xl shadow-2xl border border-gray-100 p-2 z-50 animate-in fade-in zoom-in-95 duration-100 max-h-80 overflow-y-auto">
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  setActiveSegment(null);
+                  setMapTarget('departure');
+                }}
+                className="w-full text-left p-2.5 mb-1 rounded-xl bg-cyan-50/70 hover:bg-cyan-100/70 text-[#00aff5] font-bold text-xs flex items-center gap-2 transition-colors"
+              >
+                <span>🗺️</span>
+                <span>Select Leaving from on Map</span>
+              </button>
               <div className="text-[10px] font-bold text-[#708c91] uppercase tracking-wider px-3 py-1.5">
                 {depQuery.trim() === '' ? 'Recent places & cities' : 'Suggested locations'}
               </div>
@@ -200,16 +271,51 @@ export const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
                 onChange={e => {
                   setArrQuery(e.target.value);
                   setArrival(e.target.value);
+                  setDlat(undefined);
+                  setDlng(undefined);
                 }}
                 onFocus={() => setActiveSegment('arrival')}
                 className="w-full bg-transparent font-bold text-sm sm:text-base text-[#054752] placeholder-[#708c91] outline-none truncate"
               />
             </div>
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation();
+                setActiveSegment(null);
+                setMapTarget('arrival');
+              }}
+              title="Select destination on map"
+              aria-label="Select destination on map"
+              className={`shrink-0 px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+                dlat !== undefined
+                  ? 'bg-[#00aff5] text-white'
+                  : 'bg-cyan-50 text-[#00aff5] hover:bg-cyan-100'
+              }`}
+            >
+              <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+              </svg>
+              <span className="hidden xl:inline">{dlat !== undefined ? 'Pin set' : 'Map'}</span>
+            </button>
           </div>
 
           {/* Autocomplete Dropdown */}
           {activeSegment === 'arrival' && (
             <div className="absolute left-0 top-full mt-3 w-80 sm:w-96 bg-white rounded-2xl shadow-2xl border border-gray-100 p-2 z-50 animate-in fade-in zoom-in-95 duration-100 max-h-80 overflow-y-auto">
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  setActiveSegment(null);
+                  setMapTarget('arrival');
+                }}
+                className="w-full text-left p-2.5 mb-1 rounded-xl bg-cyan-50/70 hover:bg-cyan-100/70 text-[#00aff5] font-bold text-xs flex items-center gap-2 transition-colors"
+              >
+                <span>🗺️</span>
+                <span>Select Going to on Map</span>
+              </button>
               <div className="text-[10px] font-bold text-[#708c91] uppercase tracking-wider px-3 py-1.5">
                 {arrQuery.trim() === '' ? 'Popular destinations' : 'Suggested locations'}
               </div>
@@ -344,6 +450,15 @@ export const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
           </button>
         </div>
       </div>
+
+      <MapLocationPickerModal
+        isOpen={mapTarget !== null}
+        onClose={() => setMapTarget(null)}
+        onConfirmLocation={handleMapLocationConfirmed}
+        initialLat={mapTarget === 'departure' ? olat : mapTarget === 'arrival' ? dlat : undefined}
+        initialLng={mapTarget === 'departure' ? olng : mapTarget === 'arrival' ? dlng : undefined}
+        title={mapTarget === 'departure' ? 'Select Leaving From Location' : 'Select Going To Location'}
+      />
     </div>
   );
 };

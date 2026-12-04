@@ -1,6 +1,6 @@
 import { TokenizedPrice } from './blablacar-search';
 
-export type BookingStatus = 'pending' | 'confirmed' | 'cancelled';
+export type BookingStatus = 'pending' | 'confirmed' | 'completed' | 'cancelled';
 export type PaymentMethod = 'CASH' | 'ONLINE' | 'CARD';
 
 export interface BookingRequest {
@@ -26,6 +26,8 @@ export interface BookingResponse {
     currency: string;
     status: BookingStatus;
     payment_method: PaymentMethod;
+    cancelled_at?: string;
+    cancelled_by?: string;
     created_at: string;
   };
   trip?: {
@@ -69,6 +71,8 @@ export interface RideLeg {
 }
 
 export interface DriverProfileInfo {
+  id?: string;
+  email?: string;
   displayName: string;
   profilePictureURL?: string;
   rating?: {
@@ -127,6 +131,9 @@ export interface RideDetailsData {
   };
   available_seats: number;
   total_seats: number;
+  status?: 'upcoming' | 'ongoing' | 'completed' | 'cancelled' | string;
+  cancelled_at?: string;
+  completed_at?: string;
   instant_booking: boolean;
   two_max_back: boolean;
   air_conditioning: boolean;

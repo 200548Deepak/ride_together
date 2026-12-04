@@ -12,6 +12,11 @@ export async function POST() {
     sameSite: 'lax'
   });
 
+  response.cookies.set('refresh_token', '', {
+    path: '/',
+    expires: new Date(0),
+    sameSite: 'lax'
+  });
+
   return response;
 }
-

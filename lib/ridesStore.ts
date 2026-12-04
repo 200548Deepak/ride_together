@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { getNormalizedRideStatus, isRideCompletedOrFinished } from './rideLifecycle';
 
 export interface PublishedRide {
   id: string;
@@ -20,7 +21,19 @@ export interface PublishedRide {
   available_seats: number;
   price_amount: number;
   currency: string;
-  status: 'SCHEDULED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+  status:
+    | 'upcoming'
+    | 'ongoing'
+    | 'completed'
+    | 'cancelled'
+    | 'active'
+    | 'SCHEDULED'
+    | 'ACTIVE'
+    | 'IN_PROGRESS'
+    | 'COMPLETED'
+    | 'CANCELLED';
+  cancelled_at?: string;
+  completed_at?: string;
   instant_booking: boolean;
   two_max_back: boolean;
   air_conditioning: boolean;
@@ -59,8 +72,10 @@ export interface PublishedRide {
     seats_reserved: number;
     total_price: number;
     currency: string;
-    status: 'pending' | 'confirmed' | 'cancelled';
+    status: 'pending' | 'confirmed' | 'completed' | 'cancelled';
     payment_method: 'CASH' | 'ONLINE' | 'CARD';
+    cancelled_at?: string;
+    cancelled_by?: string;
     created_at: string;
     passenger?: {
       id: string;
@@ -415,15 +430,45 @@ export function bookSharedRide(
     passenger_name?: string;
     passenger_email?: string;
   }
-): { success: boolean; booking?: PublishedRide['bookings'][0]; error?: string } {
+): { success: boolean; booking?: PublishedRide['bookings'][0]; error?: string; code?: string } {
   const ride = getSharedRideById(rideId);
   if (!ride) {
-    return { success: false, error: 'Ride not found' };
+    return { success: false, code: 'RIDE_NOT_FOUND', error: 'Ride not found' };
+  }
+
+  const normalizedPassengerEmail = bookingData.passenger_email?.trim().toLowerCase();
+  const normalizedDriverEmail = ride.driver?.email?.trim().toLowerCase();
+  if (
+    ride.driver_id === bookingData.passenger_id ||
+    (normalizedPassengerEmail && normalizedDriverEmail && normalizedPassengerEmail === normalizedDriverEmail)
+  ) {
+    return {
+      success: false,
+      code: 'SELF_BOOKING_NOT_ALLOWED',
+      error: 'Drivers cannot book seats on their own published ride.',
+    };
+  }
+
+  if (ride.status?.toLowerCase() === 'cancelled') {
+    return {
+      success: false,
+      code: 'RIDE_CANCELLED',
+      error: 'This ride has been cancelled by the driver and can no longer be booked.',
+    };
+  }
+
+  if (isRideCompletedOrFinished(ride)) {
+    return {
+      success: false,
+      code: 'RIDE_COMPLETED',
+      error: 'This ride has already finished and can no longer be booked.',
+    };
   }
 
   if (ride.available_seats < bookingData.seats_reserved) {
     return {
       success: false,
+      code: 'NOT_ENOUGH_SEATS',
       error: `Only ${ride.available_seats} seat(s) remaining for this ride.`,
     };
   }
@@ -458,27 +503,318 @@ export function bookSharedRide(
 }
 
 /**
- * Update reservation status (driver accepts/declines)
+ * Find booking by ID across all rides
  */
-export function updateSharedBookingStatus(
-  bookingId: string,
-  status: 'confirmed' | 'cancelled'
-): boolean {
+export function getSharedBookingById(bookingId: string) {
   const store = getAllSharedRides();
   for (const ride of store) {
     const booking = ride.bookings.find(b => b.id === bookingId);
     if (booking) {
+      return { booking, ride };
+    }
+  }
+  return null;
+}
+
+/**
+ * Update reservation status (driver accepts/declines)
+ */
+export function updateSharedBookingStatus(
+  bookingId: string,
+  status: 'confirmed' | 'cancelled',
+  actorId?: string
+): { success: boolean; error?: string; code?: string } {
+  const store = getAllSharedRides();
+  for (const ride of store) {
+    const booking = ride.bookings.find(b => b.id === bookingId);
+    if (booking) {
+      if (booking.status === 'completed' || isRideCompletedOrFinished(ride)) {
+        return {
+          success: false,
+          code: 'RIDE_COMPLETED',
+          error: 'Completed rides and bookings cannot be modified or cancelled.',
+        };
+      }
+
       const prevStatus = booking.status;
       booking.status = status;
 
-      if (prevStatus === 'confirmed' && status === 'cancelled') {
-        ride.available_seats = Math.min(ride.total_seats, ride.available_seats + booking.seats_reserved);
+      if ((prevStatus === 'confirmed' || prevStatus === 'pending') && status === 'cancelled') {
+        booking.cancelled_at = new Date().toISOString();
+        if (actorId) booking.cancelled_by = actorId;
+        if (ride.status?.toLowerCase() !== 'cancelled') {
+          ride.available_seats = Math.min(ride.total_seats, ride.available_seats + booking.seats_reserved);
+        }
       } else if (prevStatus === 'pending' && status === 'confirmed') {
-        // Seats already deducted upon reservation request
+        // Seats already held upon reservation request
       }
       saveRidesToDisk(store);
-      return true;
+      return { success: true };
     }
   }
-  return false;
+  return { success: false, code: 'BOOKING_NOT_FOUND', error: 'Booking not found.' };
+}
+
+/**
+ * Atomically cancel a booking by passenger or ride driver in shared store,
+ * restoring seats back to the ride (capped at total_seats).
+ * Strictly rejects cancellations if the ride or booking is already completed/finished.
+ */
+export function cancelSharedBooking(
+  bookingId: string,
+  actorId: string,
+  actorEmail?: string
+): {
+  success: boolean;
+  code?: string;
+  error?: string;
+  booking?: PublishedRide['bookings'][0];
+  ride?: PublishedRide;
+  seatsRestored?: number;
+} {
+  const store = getAllSharedRides();
+  const normActorId = actorId?.trim().toLowerCase();
+  const normActorEmail = actorEmail?.trim().toLowerCase();
+  const derivedActorId = normActorEmail ? `usr_${normActorEmail.replace(/[^a-z0-9]/g, '_')}` : undefined;
+
+  for (const ride of store) {
+    const booking = ride.bookings.find(b => b.id === bookingId);
+    if (!booking) continue;
+
+    // Ownership check (must be booking passenger or ride driver)
+    const isPassenger =
+      (normActorId && (booking.passenger_id?.toLowerCase() === normActorId || booking.passenger?.id?.toLowerCase() === normActorId)) ||
+      (derivedActorId && booking.passenger_id?.toLowerCase() === derivedActorId) ||
+      (normActorEmail && booking.passenger?.email?.toLowerCase() === normActorEmail);
+
+    const isDriver =
+      (normActorId && (ride.driver_id?.toLowerCase() === normActorId || ride.driver?.id?.toLowerCase() === normActorId)) ||
+      (derivedActorId && ride.driver_id?.toLowerCase() === derivedActorId) ||
+      (normActorEmail && ride.driver?.email?.toLowerCase() === normActorEmail);
+
+    if (!isPassenger && !isDriver) {
+      return {
+        success: false,
+        code: 'FORBIDDEN',
+        error: 'You are not authorized to cancel this booking.',
+      };
+    }
+
+    if (booking.status === 'completed' || isRideCompletedOrFinished(ride)) {
+      return {
+        success: false,
+        code: 'RIDE_COMPLETED',
+        error: 'Cannot cancel a booking after the ride has finished.',
+      };
+    }
+
+    if (booking.status === 'cancelled') {
+      return {
+        success: false,
+        code: 'ALREADY_CANCELLED',
+        error: 'This booking is already cancelled.',
+      };
+    }
+
+    const prevStatus = booking.status;
+    const prevSeats = ride.available_seats;
+    const nowIso = new Date().toISOString();
+
+    booking.status = 'cancelled';
+    booking.cancelled_at = nowIso;
+    booking.cancelled_by = actorId;
+
+    let seatsRestored = 0;
+    const normRideStatus = getNormalizedRideStatus(ride);
+    if ((prevStatus === 'confirmed' || prevStatus === 'pending') && (normRideStatus === 'upcoming' || normRideStatus === 'ongoing')) {
+      ride.available_seats = Math.min(ride.total_seats, ride.available_seats + booking.seats_reserved);
+      seatsRestored = Math.max(0, ride.available_seats - prevSeats);
+    }
+
+    saveRidesToDisk(store);
+
+    return {
+      success: true,
+      booking,
+      ride,
+      seatsRestored,
+    };
+  }
+
+  return {
+    success: false,
+    code: 'BOOKING_NOT_FOUND',
+    error: 'Booking not found.',
+  };
+}
+
+/**
+ * Atomically cancel a ride by its owner driver and cascade cancellation to all active bookings.
+ * Strictly rejects cancellation if the ride has already finished / been completed.
+ */
+export function cancelSharedRide(
+  rideId: string,
+  driverId: string,
+  driverEmail?: string
+): {
+  success: boolean;
+  code?: string;
+  error?: string;
+  ride?: PublishedRide;
+  affectedBookings?: PublishedRide['bookings'];
+} {
+  const store = getAllSharedRides();
+  const ride = store.find(r => r.id === rideId || r.multimodal_id === rideId);
+
+  if (!ride) {
+    return {
+      success: false,
+      code: 'RIDE_NOT_FOUND',
+      error: 'Ride not found.',
+    };
+  }
+
+  const normDriverId = driverId?.trim().toLowerCase();
+  const normDriverEmail = driverEmail?.trim().toLowerCase();
+  const derivedId = normDriverEmail ? `usr_${normDriverEmail.replace(/[^a-z0-9]/g, '_')}` : undefined;
+
+  const isOwner =
+    (normDriverId && (ride.driver_id?.toLowerCase() === normDriverId || ride.driver?.id?.toLowerCase() === normDriverId)) ||
+    (derivedId && ride.driver_id?.toLowerCase() === derivedId) ||
+    (normDriverEmail && ride.driver?.email?.toLowerCase() === normDriverEmail);
+
+  if (!isOwner) {
+    return {
+      success: false,
+      code: 'FORBIDDEN',
+      error: 'Only the driver who created this ride can cancel it.',
+    };
+  }
+
+  if (isRideCompletedOrFinished(ride)) {
+    return {
+      success: false,
+      code: 'RIDE_COMPLETED',
+      error: 'Cannot cancel a ride that has already finished or been completed.',
+    };
+  }
+
+  if (ride.status?.toLowerCase() === 'cancelled') {
+    return {
+      success: false,
+      code: 'ALREADY_CANCELLED',
+      error: 'This ride has already been cancelled.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  ride.status = 'cancelled';
+  ride.available_seats = 0;
+  ride.cancelled_at = nowIso;
+
+  const affectedBookings: PublishedRide['bookings'] = [];
+  for (const b of ride.bookings || []) {
+    if (b.status !== 'cancelled' && b.status !== 'completed') {
+      b.status = 'cancelled';
+      b.cancelled_at = nowIso;
+      b.cancelled_by = driverId;
+      affectedBookings.push(b);
+    }
+  }
+
+  saveRidesToDisk(store);
+
+  return {
+    success: true,
+    ride,
+    affectedBookings,
+  };
+}
+
+/**
+ * Atomically mark a ride as completed by its owner driver:
+ * - Sets ride.status = 'completed', completed_at = now, available_seats = 0
+ * - Transitions active 'confirmed' bookings -> 'completed'
+ * - Marks lingering 'pending' requests -> 'cancelled'
+ */
+export function completeSharedRide(
+  rideId: string,
+  driverId: string,
+  driverEmail?: string
+): {
+  success: boolean;
+  code?: string;
+  error?: string;
+  ride?: PublishedRide;
+  updatedBookings?: PublishedRide['bookings'];
+} {
+  const store = getAllSharedRides();
+  const ride = store.find(r => r.id === rideId || r.multimodal_id === rideId);
+
+  if (!ride) {
+    return {
+      success: false,
+      code: 'RIDE_NOT_FOUND',
+      error: 'Ride not found.',
+    };
+  }
+
+  const normDriverId = driverId?.trim().toLowerCase();
+  const normDriverEmail = driverEmail?.trim().toLowerCase();
+  const derivedId = normDriverEmail ? `usr_${normDriverEmail.replace(/[^a-z0-9]/g, '_')}` : undefined;
+
+  const isOwner =
+    (normDriverId && (ride.driver_id?.toLowerCase() === normDriverId || ride.driver?.id?.toLowerCase() === normDriverId)) ||
+    (derivedId && ride.driver_id?.toLowerCase() === derivedId) ||
+    (normDriverEmail && ride.driver?.email?.toLowerCase() === normDriverEmail);
+
+  if (!isOwner) {
+    return {
+      success: false,
+      code: 'FORBIDDEN',
+      error: 'Only the driver who published this ride can mark it as completed.',
+    };
+  }
+
+  if (ride.status?.toLowerCase() === 'cancelled') {
+    return {
+      success: false,
+      code: 'RIDE_CANCELLED',
+      error: 'Cancelled rides cannot be marked as completed.',
+    };
+  }
+
+  if (ride.status?.toLowerCase() === 'completed') {
+    return {
+      success: false,
+      code: 'ALREADY_COMPLETED',
+      error: 'This ride has already been completed.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  ride.status = 'completed';
+  ride.completed_at = nowIso;
+  ride.available_seats = 0;
+
+  const updatedBookings: PublishedRide['bookings'] = [];
+  for (const b of ride.bookings || []) {
+    if (b.status === 'confirmed') {
+      b.status = 'completed';
+      updatedBookings.push(b);
+    } else if (b.status === 'pending') {
+      b.status = 'cancelled';
+      b.cancelled_at = nowIso;
+      b.cancelled_by = driverId;
+      updatedBookings.push(b);
+    }
+  }
+
+  saveRidesToDisk(store);
+
+  return {
+    success: true,
+    ride,
+    updatedBookings,
+  };
 }

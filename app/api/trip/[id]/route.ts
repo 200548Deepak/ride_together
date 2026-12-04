@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabaseClient';
 import { getSharedRideById, PublishedRide } from '@/lib/ridesStore';
+import { getNormalizedRideStatus } from '@/lib/rideLifecycle';
 import { RideDetailsData } from '@/types/booking';
 
 export async function GET(
@@ -33,6 +34,7 @@ export async function GET(
         ),
         bookings:bookings (
           id,
+          status,
           seats_reserved,
           passenger:passenger_id (
             id,
@@ -88,13 +90,19 @@ export async function GET(
         month: 'long'
       });
 
-      const passengers = (ride.bookings || []).map((b: any) => ({
-        id: b.passenger?.id || b.id,
-        displayName: b.passenger?.name || 'Passenger',
-        profilePictureURL: b.passenger?.avatar_url || 'https://cdn.blablacar.com/comuto3/images/avatar/pixar/passenger-m-02.png',
-        seatsBooked: b.seats_reserved || 1,
-        itineraryDescription: `${ride.departure_city} → ${ride.arrival_city}`
-      }));
+      const passengers = (ride.bookings || [])
+        .filter((b: any) => b.status?.toLowerCase() !== 'cancelled')
+        .map((b: any) => ({
+          id: b.passenger?.id || b.id,
+          displayName: b.passenger?.name || 'Passenger',
+          profilePictureURL: b.passenger?.avatar_url || 'https://cdn.blablacar.com/comuto3/images/avatar/pixar/passenger-m-02.png',
+          seatsBooked: b.seats_reserved || 1,
+          itineraryDescription: `${ride.departure_city} → ${ride.arrival_city}`
+        }));
+
+      const lifecycleStatus = getNormalizedRideStatus(ride);
+      const isCancelled = lifecycleStatus === 'cancelled';
+      const isCompleted = lifecycleStatus === 'completed';
 
       const rideDetails: RideDetailsData = {
         id: ride.id,
@@ -159,6 +167,8 @@ export async function GET(
           code: ride.multimodal_id || ride.id
         },
         driver: {
+          id: ride.driver_id || ride.driver?.id,
+          email: ride.driver?.email,
           displayName: ride.driver?.name || 'Driver',
           profilePictureURL: ride.driver?.avatar_url || 'https://cdn.blablacar.com/user-profile-picture/le1WcLGZezEmeBJxkTi4s7/thumbnail_144x144.jpeg',
           rating: {
@@ -184,8 +194,11 @@ export async function GET(
           model: ride.vehicle.model,
           color: ride.vehicle.color
         } : undefined,
-        available_seats: ride.available_seats,
+        available_seats: isCancelled || isCompleted ? 0 : ride.available_seats,
         total_seats: ride.total_seats,
+        status: lifecycleStatus,
+        cancelled_at: ride.cancelled_at,
+        completed_at: ride.completed_at,
         instant_booking: ride.instant_booking,
         two_max_back: ride.two_max_back,
         air_conditioning: ride.air_conditioning,

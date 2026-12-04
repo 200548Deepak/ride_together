@@ -10,6 +10,7 @@ import {
 } from '../types/blablacar-search';
 import { randomUUID } from 'crypto';
 import { getAllSharedRides, PublishedRide } from './ridesStore';
+import { isRideCompletedOrFinished } from './rideLifecycle';
 
 interface RawRideRecord {
   ride_id: string;
@@ -257,15 +258,39 @@ function cityMatches(queryCity: string, rideCity: string): boolean {
   return false;
 }
 
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+function parseCoordParam(val: unknown): number | undefined {
+  if (val === undefined || val === null || val === '') return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 export async function executeSearch(params: SearchQueryRequest): Promise<BlaBlaCarSearchResponse> {
   const searchUuid = randomUUID();
 
   // Extract query filters
   const departureCity = (params.fn || '').split(',')[0].trim();
   const arrivalCity = (params.tn || '').split(',')[0].trim();
+  const originLat = parseCoordParam(params.olat ?? params.from_lat);
+  const originLng = parseCoordParam(params.olng ?? params.from_lng);
+  const destLat = parseCoordParam(params.dlat ?? params.to_lat);
+  const destLng = parseCoordParam(params.dlng ?? params.to_lng);
+  const hasOriginCoords = originLat !== undefined && originLng !== undefined;
+  const hasDestCoords = destLat !== undefined && destLng !== undefined;
   const requestedDate = params.db || params.departure_date || new Date().toISOString().split('T')[0];
   const seats = Number(params.seats || params.requested_seats || 1);
-  const sort = params.sort || 'dep_time:asc';
+  const sort = params.sort || (hasOriginCoords || hasDestCoords ? 'dep_dist:asc' : 'dep_time:asc');
 
   const filterVerified = parseBooleanParam(params.verified_id);
   const filterAutoApprove = parseBooleanParam(params.auto_approve);
@@ -275,12 +300,20 @@ export async function executeSearch(params: SearchQueryRequest): Promise<BlaBlaC
   const filterSmokers = parseBooleanParam(params.smokers);
   const filterPets = parseBooleanParam(params.pets);
 
-  // 1. Gather all published rides from the shared store (includes all driver-created rides!)
-  const sharedRidesRaw = getAllSharedRides().map(publishedRideToRaw);
+  // 1. Gather all active published rides from the shared store (excluding cancelled & finished rides)
+  const sharedRidesRaw = getAllSharedRides()
+    .filter(r => r.status?.toLowerCase() !== 'cancelled' && !isRideCompletedOrFinished(r))
+    .map(publishedRideToRaw);
 
-  // 2. Combine with seed mock rides
+  // 2. Combine with seed mock rides (only if not cancelled/completed in shared store)
+  const inactiveIds = new Set(
+    getAllSharedRides()
+      .filter(r => r.status?.toLowerCase() === 'cancelled' || isRideCompletedOrFinished(r))
+      .map(r => r.id)
+  );
   const allPool: RawRideRecord[] = [...sharedRidesRaw];
   for (const seed of MOCK_RIDES) {
+    if (inactiveIds.has(seed.ride_id)) continue;
     if (!allPool.some(r => r.ride_id === seed.ride_id || r.multimodal_id === seed.multimodal_id)) {
       allPool.push(seed);
     }
@@ -295,7 +328,7 @@ export async function executeSearch(params: SearchQueryRequest): Promise<BlaBlaC
       const { createClient } = await import('@supabase/supabase-js');
       const supabase = createClient(supabaseUrl, supabaseKey);
 
-      // Try direct select first
+      // Try direct select first (upcoming/ongoing rides only)
       const { data: dbRides } = await supabase
         .from('rides')
         .select(`
@@ -312,10 +345,12 @@ export async function executeSearch(params: SearchQueryRequest): Promise<BlaBlaC
             model
           )
         `)
+        .not('status', 'in', '("cancelled","CANCELLED","completed","COMPLETED")')
         .order('departure_time', { ascending: true });
 
       if (dbRides && dbRides.length > 0) {
         for (const dr of dbRides) {
+          if (isRideCompletedOrFinished(dr)) continue;
           const depTime = new Date(dr.departure_time);
           const arrTime = new Date(dr.arrival_time);
           const mapped: RawRideRecord = {
@@ -361,20 +396,34 @@ export async function executeSearch(params: SearchQueryRequest): Promise<BlaBlaC
     }
   }
 
-  // 4. Match against rider's search route
+  // 4. Match against rider's search route (coordinates proximity <= 50km or city match)
+  const PROXIMITY_RADIUS_KM = 50;
   let matchedRides = allPool.filter(r => {
-    const depOk = cityMatches(departureCity, r.departure_city);
-    const arrOk = cityMatches(arrivalCity, r.arrival_city);
+    const depDist = hasOriginCoords
+      ? haversineKm(originLat!, originLng!, r.departure_lat, r.departure_lon)
+      : undefined;
+    const arrDist = hasDestCoords
+      ? haversineKm(destLat!, destLng!, r.arrival_lat, r.arrival_lon)
+      : undefined;
+
+    const depOk = hasOriginCoords
+      ? (depDist! <= PROXIMITY_RADIUS_KM || (Boolean(departureCity) && cityMatches(departureCity, r.departure_city)))
+      : cityMatches(departureCity, r.departure_city);
+
+    const arrOk = hasDestCoords
+      ? (arrDist! <= PROXIMITY_RADIUS_KM || (Boolean(arrivalCity) && cityMatches(arrivalCity, r.arrival_city)))
+      : cityMatches(arrivalCity, r.arrival_city);
+
     return depOk && arrOk;
   });
 
-  // If strict city match returns 0, return all available pool rides so riders can always explore rides
-  if (matchedRides.length === 0) {
+  // If strict city match returns 0 without explicit map coordinates, fall back to available rides
+  if (matchedRides.length === 0 && !hasOriginCoords && !hasDestCoords) {
     matchedRides = allPool;
   }
 
   // 5. Apply user filters
-  let rawRides = matchedRides.filter(r => {
+  const rawRides = matchedRides.filter(r => {
     if (r.available_seats < seats) return false;
     if (filterVerified && !r.driver_is_verified) return false;
     if (filterAutoApprove && !r.instant_booking) return false;
@@ -391,6 +440,22 @@ export async function executeSearch(params: SearchQueryRequest): Promise<BlaBlaC
     rawRides.sort((a, b) => a.price_amount - b.price_amount);
   } else if (sort === 'duration:asc') {
     rawRides.sort((a, b) => a.duration_minutes - b.duration_minutes);
+  } else if (sort === 'dep_dist:asc' && hasOriginCoords) {
+    rawRides.sort((a, b) => {
+      const distA =
+        haversineKm(originLat!, originLng!, a.departure_lat, a.departure_lon) +
+        (hasDestCoords ? haversineKm(destLat!, destLng!, a.arrival_lat, a.arrival_lon) : 0);
+      const distB =
+        haversineKm(originLat!, originLng!, b.departure_lat, b.departure_lon) +
+        (hasDestCoords ? haversineKm(destLat!, destLng!, b.arrival_lat, b.arrival_lon) : 0);
+      return distA - distB;
+    });
+  } else if (sort === 'arr_dist:asc' && hasDestCoords) {
+    rawRides.sort((a, b) => {
+      const distA = haversineKm(destLat!, destLng!, a.arrival_lat, a.arrival_lon);
+      const distB = haversineKm(destLat!, destLng!, b.arrival_lat, b.arrival_lon);
+      return distA - distB;
+    });
   } else {
     rawRides.sort((a, b) => new Date(a.departure_time).getTime() - new Date(b.departure_time).getTime());
   }

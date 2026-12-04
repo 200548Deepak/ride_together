@@ -12,10 +12,10 @@ export interface TokenPayload {
 }
 
 /**
- * Sign a standard access token (valid for 24 hours)
+ * Sign a standard access token (valid for 7 days)
  */
 export function signAccessToken(payload: TokenPayload): string {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: '24h' });
+  return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
 }
 
 /**
